@@ -1,0 +1,14 @@
+build/
+*.elf
+*.map
+tests/.lovyangfx/
+tests/.obj/
+tests/shots/
+tests/sketch.cpp
+tests/test_host
+# optional local screensaver logo
+HondaOBD_CYD/logo.h
+.vscode/
+.DS_Store
+Thumbs.db
+*.bak*
