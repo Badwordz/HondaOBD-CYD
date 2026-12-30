@@ -1,6 +1,6 @@
 {
   "name": "HondaOBD Dash (ST7789)",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "new_install_prompt_erase": false,
   "builds": [
     {

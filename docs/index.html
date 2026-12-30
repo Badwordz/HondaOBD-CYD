@@ -16,7 +16,7 @@
   section { background:#111114; border:1px solid #26262c; border-radius:14px; padding:20px; margin:16px 0; }
   h2 { margin:0 0 12px; font-size:19px; } h3 { margin:0; font-size:22px; }
   ol,ul { margin:0; padding-left:20px; } a { color:#ff6a6d; }
-  .two { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:14px; margin-top:16px; }
+  .two { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; margin-top:16px; }
   .card { background:#18181c; border:1px solid #303038; border-radius:12px; padding:18px; }
   .card p { margin:6px 0 16px; color:var(--m); font-size:15px; }
   esp-web-install-button button { width:100%; background:var(--r); color:#fff; border:0; border-radius:10px; padding:14px;
@@ -24,24 +24,26 @@
   esp-web-install-button button:hover { background:#f2282c; } button:focus-visible { outline:3px solid #fff; outline-offset:2px; }
   .shots { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:10px; }
   .shots img { width:100%; border-radius:8px; border:1px solid #303038; display:block; }
+  .demo { display:block; width:100%; max-width:800px; height:auto; margin:0 auto 20px; border-radius:14px; border:1px solid #303038; }
   .note { color:var(--m); font-size:14px; } .note:not(section) { margin:14px 0 0; }
 </style>
 </head>
 <body>
 <main>
   <h1>HondaOBD <span>Dash</span></h1>
-  <p>OBD-II dashboard for the 2.8&Prime; Cheap Yellow Display (ESP32-2432S028)</p>
+  <p>OBD-II dashboard for the 2.8&Prime; Cheap Yellow Display (ESP32-2432S028) and the Hosyond 2.8&Prime; ESP32-S3 display</p>
+  <img class="demo" src="assets/demo.gif" width="800" height="610" alt="Animated demo: six dashboards during a simulated drive">
 
   <section>
     <h2>Install from your browser</h2>
     <ol>
-      <li>Connect the CYD to your computer with a USB data cable.</li>
+      <li>Connect the display to your computer with a USB data cable.</li>
       <li>Open this page in Chrome or Edge on a desktop computer.</li>
-      <li>Pick the version for your display chip and choose the serial port (often &ldquo;CH340&rdquo; or &ldquo;USB Serial&rdquo;).</li>
+      <li>Pick your version and choose the serial port (often &ldquo;CH340&rdquo; or &ldquo;USB Serial&rdquo;, for the Hosyond &ldquo;USB JTAG/serial debug unit&rdquo;).</li>
     </ol>
     <div class="two">
       <div class="card">
-        <h3>ILI9341</h3>
+        <h3>CYD, ILI9341</h3>
         <p>Most common, including the original CYD with one USB port.</p>
         <esp-web-install-button manifest="manifest-ili9341.json">
           <button slot="activate">Install for ILI9341</button>
@@ -50,7 +52,7 @@
         </esp-web-install-button>
       </div>
       <div class="card">
-        <h3>ST7789</h3>
+        <h3>CYD, ST7789</h3>
         <p>Used on many CYD boards with two USB ports (USB-C and micro-USB).</p>
         <esp-web-install-button manifest="manifest-st7789.json">
           <button slot="activate">Install for ST7789</button>
@@ -58,19 +60,35 @@
           <span slot="not-allowed">Web Serial needs a secure (https) page.</span>
         </esp-web-install-button>
       </div>
+      <div class="card">
+        <h3>Hosyond ESP32-S3</h3>
+        <p>2.8&Prime; ES3C28P with speaker connector. For BLE and Wi-Fi adapters, not classic Bluetooth.</p>
+        <esp-web-install-button manifest="manifest-hosyond-s3.json">
+          <button slot="activate">Install for Hosyond</button>
+          <span slot="unsupported">Use Chrome or Edge on a desktop computer.</span>
+          <span slot="not-allowed">Web Serial needs a secure (https) page.</span>
+        </esp-web-install-button>
+      </div>
     </div>
-    <p class="note"><b>Not sure which one?</b> Both chips exist on boards that look identical. Try one: if the screen stays white, or the picture is mirrored, striped or looks like a negative, install the other. Nothing breaks.</p>
-    <p class="note">Settings are kept when you update. Port not listed? Install the <a href="https://www.wch-ic.com/downloads/CH341SER_EXE.html">CH340 driver</a>. Flashing does not start? Hold BOOT while you click Install.</p>
+    <p class="note"><b>Not sure which CYD you have?</b> Both chips exist on boards that look identical. Try one: if the screen stays white, or the picture is mirrored, striped or looks like a negative, install the other. Nothing breaks.</p>
+    <p class="note">Settings are kept when you update, as long as you do not choose to erase. Port not listed? Install the <a href="https://www.wch-ic.com/downloads/CH341SER_EXE.html">CH340 driver</a>. Flashing does not start? Hold BOOT while you click Install.</p>
   </section>
 
   <section>
     <h2>First start</h2>
     <ol>
-      <li>Hold the screen while the CYD boots to calibrate the touch panel, then tap the three crosses.</li>
-      <li>Plug a Bluetooth ELM327 adapter into the OBD port and switch the ignition on. The dash finds adapters with CHX, OBD, ELM, CBT or V-LINK in their name.</li>
-      <li>Pairing fails? Open <b>Connection</b> and try another PIN, or switch to BLE.</li>
+      <li>CYD: hold the screen while it boots to calibrate the touch panel, then tap the three crosses.</li>
+      <li>Plug an ELM327 adapter into the OBD port and switch the ignition on. The dash finds adapters with CHX, OBD, ELM, CBT or V-LINK in their name.</li>
+      <li>Hosyond: it looks for BLE and Wi-Fi adapters by itself. The shift beep is under <b>Settings &gt; Sound</b>.</li>
+      <li>CYD: pairing fails? Open <b>Connection</b> and try another PIN, or switch to BLE.</li>
       <li>Hold the dashboard to change its style. Dutch is available in <b>Settings &gt; Language</b>.</li>
     </ol>
+  </section>
+
+  <section>
+    <h2>No car at hand? Test it with FakeOBD</h2>
+    <p style="margin:0 0 12px"><a href="https://badwordz.github.io/FakeOBD/"><b>FakeOBD</b></a> turns a second ESP32 or an M5Stack Atom Lite into an ELM327 adapter in a car that is always driving. Flash it from your browser and power it: this dash finds it by itself, and the gauges start to move.</p>
+    <a href="https://badwordz.github.io/FakeOBD/">Flash FakeOBD</a> &middot; <a href="https://github.com/Badwordz/FakeOBD">FakeOBD on GitHub</a>
   </section>
 
   <section>
@@ -80,7 +98,7 @@
       <img src="assets/dash-fl5.png" alt="FL5 style dashboard"><img src="assets/dash-crx.png" alt="Digital CRX style dashboard">
       <img src="assets/dash-hrv.png" alt="HR-V style dashboard"><img src="assets/dash-nsx.png" alt="NSX style dashboard">
     </div>
-    <p class="note">Rendered with the firmware's own drawing code and sample data, not photos.</p>
+    <p class="note">Demo and pictures are rendered with the firmware's own drawing code and sample data, not photos.</p>
   </section>
 
   <section class="note">

@@ -16,3 +16,6 @@ python3 gen.py ../HondaOBD_CYD/HondaOBD_CYD.ino
 g++ -I stubs $F -g -O1 -fsanitize=address,undefined -DTFT_PANEL=2 -I ../HondaOBD_CYD host.cpp $O/*.o -Wl,--gc-sections -lpthread -o test_host
 ./test_host
 NL=1 ./test_host
+g++ -I stubs $F -g -O1 -fsanitize=address,undefined -DCONFIG_IDF_TARGET_ESP32S3 -I ../HondaOBD_CYD host_s3.cpp $O/*.o -Wl,--gc-sections -lpthread -o test_s3
+./test_s3
+NL=1 ./test_s3

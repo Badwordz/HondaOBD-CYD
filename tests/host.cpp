@@ -37,6 +37,9 @@ int main(){
   int ps=pg(P_SET); pageIdx=ps; setGroup=0;
   tap(20,222); CHECK(pageIdx==ps&&setGroup==1); tap(300,222); CHECK(pageIdx==ps&&setGroup==2); tap(160,222); CHECK(setGroup==3);
   tap(300,10); CHECK(pageIdx!=ps); render(); pageIdx=ps; tap(20,10); CHECK(pageIdx==ps-1);
+  // from the dashboard back to Settings and on: the floating arrows overlap the first row (language!)
+  { float w=setLang; for(int y : {8,25,33,38,42}) for(int side=0;side<2;side++){ pageIdx=0; navT=0; dashStyle=1; tap(30,100); CHECK(pageIdx==ps); setGroup=SET_NGROUPS-1; g_ms+=300; tap(side?290:30,y); CHECK(pageIdx==(side?0:ps-1)); CHECK(setLang==w&&!restartReq); } 
+    pageIdx=ps; navT=0; setGroup=0; tap(60,120); CHECK(pageIdx==ps-1); pageIdx=ps; navT=0; setGroup=SET_NGROUPS-1; tap(290,150); CHECK(pageIdx!=ps); }   // zwevende pijlen, lege plek
   pageIdx=ps; for(int g=0;g<SET_NGROUPS;g++){ setGroup=g; navT=0; char n[20]; snprintf(n,20,"set%d",g); shot(n);} setGroup=0;
   navShow(1); g_ms+=100; render(); { char n[]="set_nav"; FILE*o=fopen("shots/set_nav.ppm","wb"); fprintf(o,"P6 320 240 255\n"); for(int i=0;i<76800;i++){uint16_t c=g_screen[i]; unsigned char p[3]={(unsigned char)((c>>11)*255/31),(unsigned char)((c>>5&63)*255/63),(unsigned char)((c&31)*255/31)}; fwrite(p,1,3,o);} fclose(o);(void)n;}
   float o=setShift[0]; tap(290,50); CHECK(setShift[0]==o+100); lng(160,222); CHECK(setShift[0]==o+100); g_ms+=1000; lng(160,222); CHECK(setShift[0]==o);

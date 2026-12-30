@@ -12,3 +12,6 @@ HondaOBD_CYD/logo.h
 .DS_Store
 Thumbs.db
 *.bak*
+tests/test_s3
+tests/test_gif
+tests/gif/

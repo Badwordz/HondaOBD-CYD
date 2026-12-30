@@ -1,16 +1,20 @@
 /*
  * ===========================================================================
  *  HondaOBD Dash  -  OBD-II dashboard for the 2.8" "Cheap Yellow Display" (ESP32-2432S028)
+ *                    and for the Hosyond 2.8" ESP32-S3 display (LCDWIKI ES3C28P, with speaker)
  *  Made for a 1999 Honda Civic EJ9 (ISO 9141-2 / K-line), works with any car
- *  that a Bluetooth ELM327 adapter can talk to.
+ *  that an ELM327 adapter can talk to.
  *  https://github.com/Badwordz/HondaOBD-CYD      MIT License
  * ===========================================================================
  *  Arduino IDE + esp32 core (Espressif) 3.x
  *    Board:            "ESP32 Dev Module"
  *    Partition Scheme: "Huge APP (3MB No OTA/1MB SPIFFS)"  <- needed for Bluetooth
+ *  Hosyond ESP32-S3 (chosen automatically when you compile for an ESP32-S3):
+ *    Board "ESP32S3 Dev Module", USB CDC On Boot: Enabled, PSRAM: OPI, Flash 16MB,
+ *    Partition: "16M Flash (3MB APP/9.9MB FATFS)". Bluetooth LE and Wi-Fi adapters only: the S3 has no classic Bluetooth.
  *  Library: LovyanGFX (lovyan03). SD, FS, BluetoothSerial and BLE are part of the core.
  *
- *  !! Choose your display chip below: TFT_PANEL 1 = ST7789, 2 = ILI9341.
+ *  !! CYD: choose your display chip below: TFT_PANEL 1 = ST7789, 2 = ILI9341.
  *
  *  UI language: English by default, Dutch in Settings > Language.
  *  (The comments in this file are in Dutch; the README explains everything in English.)
@@ -41,16 +45,30 @@
 #include <LovyanGFX.hpp>
 #include <FS.h>
 #include <SD.h>
-#include <BluetoothSerial.h>
-#include "bt_pin.h"
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+  #define BOARD_S3 1          // Hosyond 2.8" ESP32-S3 (ES3C28P)
+#else
+  #define BOARD_S3 0          // CYD ESP32-2432S028
+#endif
+#if BOARD_S3
+  #include <WiFi.h>
+  #include "driver/rtc_io.h"
+  #include "esp_heap_caps.h"
+  #include "s3_beep.h"        // schakelpiepje
+#else
+  #include <BluetoothSerial.h>
+  #include "bt_pin.h"
+#endif
 #include <BLEDevice.h>
 #include <BLEScan.h>
 #include <BLEClient.h>
 #include <BLEAdvertisedDevice.h>
 #include <Preferences.h>
-#include "esp_gap_bt_api.h"
-#include "esp_spp_api.h"
-#include "esp_bt.h"
+#if !BOARD_S3
+  #include "esp_gap_bt_api.h"
+  #include "esp_spp_api.h"
+  #include "esp_bt.h"
+#endif
 #include "esp_sleep.h"
 #include "driver/gpio.h"
 #if __has_include("logo.h")
@@ -62,13 +80,16 @@
 #include "cyd_types.h"
 #include "aafonts.h"        // zachte (anti-aliased) lettertypes, zelfde maten als FreeSans
 
-#if !defined(CONFIG_BT_CLASSIC_ENABLED) && !defined(CONFIG_BT_SPP_ENABLED)
+#if !BOARD_S3 && !defined(CONFIG_BT_CLASSIC_ENABLED) && !defined(CONFIG_BT_SPP_ENABLED)
   #error "Klassieke Bluetooth niet beschikbaar: kies board 'ESP32 Dev Module'."
 #endif
 
+#pragma GCC optimize("O3", "fast-math")     // zachte randen = veel rekenwerk; let op: isnan() werkt hiermee niet
+#define NO_VAL   (-1e9f)                    // "geen waarde" in een ritbestand
+
 // ---------------------------------------------------------------- CHX
 #define DEF_PIN        "6789"
-#define FW_VERSION     "1.0.0"
+#define FW_VERSION     "1.1.0"
 // Vast adres van je dongle (mag leeg blijven): hij wordt op naam gezocht en daarna onthouden.
 const uint8_t DEF_MAC[6] = {0, 0, 0, 0, 0, 0};
 #define DEF_SSP        false
@@ -111,6 +132,9 @@ static float setSvcOil    = 10000;  // onderhoudsintervallen in km (zie je onder
 static float setSvcAir    = 30000;
 static float setSvcPlug   = 40000;
 static float setSvcBelt   = 100000;
+static float setBeep      = 1;      // Hosyond: piepje op het schakelmoment
+static float setBeepVol   = 10;     // volume 1-10
+static float setBeepHz    = 1800;   // toonhoogte
 static float setSweep     = 1;      // 1 = gauge sweep bij het opstarten
 static float setDynoKg    = 1100;   // dyno: gewicht auto + bestuurder (kg)
 static float setCdA       = 0.62f;  // dyno: luchtweerstand Cw x frontaal opp. (m2), EJ9 ~0,32 x 1,9
@@ -143,7 +167,7 @@ float currentShiftRpm();
 #define TEMP_BAR_MAX   120.0f   //                       vol bij 120 graden
 
 // ---------------------------------------------------------------- scherm / touch
-#define SCREEN_ROT     3        // standaard: 1 = liggend; 3 = 180 graden gedraaid.
+#define SCREEN_ROT     (BOARD_S3 ? 1 : 3)  // standaard: 1 = liggend; 3 = 180 graden gedraaid.
                                 // Op het scherm te wisselen met de knop "Draai" (pagina Verbinding).
 #define TFT_INVERT     0        // 1 als de kleuren een negatief lijken
 #define TFT_SWAP_RB    0        // 1 als rood en blauw verwisseld zijn
@@ -175,6 +199,24 @@ float currentShiftRpm();
 #define LED_NC_PERIOD  2400     // duur van een keer in- en uitfaden (ms)
 
 // ---------------------------------------------------------------- pinnen CYD
+#if BOARD_S3
+#define PIN_TFT_SCLK   12
+#define PIN_TFT_MISO   -1
+#define PIN_TFT_MOSI   11
+#define PIN_TFT_CS     10
+#define PIN_TFT_DC     46
+#define PIN_TFT_BL     45
+#define PIN_T_SDA      16       // FT6336-touch en ES8311-codec delen deze I2C-bus
+#define PIN_T_SCL      15
+#define PIN_T_IRQ      17
+#define PIN_T_RST      18
+#define TOUCH_I2C      1
+#define PIN_SD_SCK     38       // de kaart wordt via SPI gelezen (CMD = MOSI, D0 = MISO, D3 = CS)
+#define PIN_SD_MISO    39
+#define PIN_SD_MOSI    40
+#define PIN_SD_CS      47
+#define PIN_LED_RGB    42       // WS2812
+#else
 #define PIN_TFT_SCLK   14
 #define PIN_TFT_MISO   12
 #define PIN_TFT_MOSI   13
@@ -194,6 +236,7 @@ float currentShiftRpm();
 #define PIN_LED_R      4        // RGB-led, actief laag
 #define PIN_LED_G      16
 #define PIN_LED_B      17
+#endif
 
 // ---------------------------------------------------------------- kleuren (RGB565)
 static constexpr uint16_t C_BLACK  = 0x0000;
@@ -219,6 +262,10 @@ static constexpr uint16_t C_ORANGE = 0xFD20;
 // ---------------------------------------------------------------- LovyanGFX-instelling voor de CYD 2-USB
 // Er zijn CYD's met een ST7789-scherm (2-USB) en met een ILI9341 (oudere CYD, sommige
 // ESP32-S/-32E-bordjes). Welke erop zit wordt bij het opstarten uitgelezen (tftDetect).
+#if BOARD_S3
+  #undef TFT_PANEL
+  #define TFT_PANEL    2        // ILI9341V (IPS)
+#endif
 #ifndef TFT_PANEL
 #define TFT_PANEL      2        // 1 = ST7789, 2 = ILI9341, 0 = auto-detect (does not work on every board)
 #endif
@@ -228,6 +275,9 @@ class LGFX : public lgfx::LGFX_Device {
   lgfx::Panel_ILI9341 _ili;
   lgfx::Bus_SPI      _bus;
   lgfx::Light_PWM    _light;
+#if BOARD_S3
+  lgfx::Touch_FT5x06 _touch;             // FT6336 heeft dezelfde registers
+#endif
 public:
   bool isIli = false;
   void useIli9341() {                     // vóór init() aanroepen
@@ -235,10 +285,18 @@ public:
     b.freq_write = ILI_SPI_HZ;            // ILI9341 is trager dan de ST7789
     _bus.config(b);
     auto c = _panel.config();
-    c.invert = false;                     // ILI9341: niet inverteren
+    c.invert = BOARD_S3;                  // ILI9341: niet inverteren, behalve het IPS-scherm van de Hosyond
     _ili.config(c);
     _ili.setBus(&_bus);
     _ili.setLight(&_light);
+#if BOARD_S3
+    auto t = _touch.config();
+    t.x_min = 0; t.x_max = 239; t.y_min = 0; t.y_max = 319;
+    t.pin_int = PIN_T_IRQ; t.pin_rst = PIN_T_RST; t.bus_shared = true; t.offset_rotation = 2;
+    t.i2c_port = TOUCH_I2C; t.i2c_addr = 0x38; t.pin_sda = PIN_T_SDA; t.pin_scl = PIN_T_SCL; t.freq = 400000;
+    _touch.config(t);
+    _ili.setTouch(&_touch);
+#endif
     setPanel(&_ili);
     isIli = true;
   }
@@ -283,9 +341,17 @@ LGFX_Sprite sprB(&lcd);                  // tekenstrook voor core 0 (oneven stro
 // Elke taak tekent in zijn eigen strook: cv en Y0 zijn per taak (thread-local).
 static __thread LGFX_Sprite* curSpr = nullptr;
 static __thread int curY0 = 0;
+static __thread uint8_t layer = 3;            // wat er nu getekend wordt: 1 = alleen het vaste deel, 2 = alleen het bewegende, 3 = alles
+#define STAT if (layer & 1)
+#define DYN  if (layer & 2)
 static __thread uint16_t* curBuf = nullptr;   // ruwe pixels van de huidige strook (bytes verwisseld, zoals het scherm ze wil)
 #define cv (*curSpr)
-SPIClass sdSPI(VSPI);                    // SD-kaart op de hardware-SPI
+#if BOARD_S3
+#define SD_SPI_BUS HSPI
+#else
+#define SD_SPI_BUS VSPI
+#endif
+SPIClass sdSPI(SD_SPI_BUS);                    // SD-kaart op de hardware-SPI
 static uint8_t screenRot = SCREEN_ROT;   // wordt bewaard in het flashgeheugen
 #define Y0 curY0                         // bovenkant van de strook die nu getekend wordt
 static volatile uint32_t frameMs = 0;
@@ -362,6 +428,10 @@ static float setLang = 0;               // 0 = English, 1 = Nederlands
 static inline const char* LG(const char* nl, const char* en) { return setLang > 0.5f ? nl : en; }
 static const char* const DICT[][2] = {
   {"Taal", "Language"},
+  {"Geluid", "Sound"},
+  {"Schakelpiep", "Shift beep"},
+  {"Volume", "Volume"},
+  {"Toonhoogte", "Pitch"},
   {"MIL-status", "MIL status"},
   {"Motorbelasting", "Engine load"},
   {"Koelvloeistof", "Coolant"},
@@ -410,10 +480,10 @@ static const char* const DICT[][2] = {
   {"3e versnelling", "3rd gear"},
   {"4e versnelling", "4th gear"},
   {"5e versnelling", "5th gear"},
-  {"Versn. onbekend", "Unknown gear"},
+  {"Zonder versn.", "Unknown gear"},
   {"Rode zone vanaf", "Redline from"},
   {"Koud onder", "Cold below"},
-  {"Koud: max toeren", "Cold: max rpm"},
+  {"Koud: max rpm", "Cold: max rpm"},
   {"Te heet vanaf", "Too hot from"},
   {"Accu laag", "Battery low"},
   {"Accu hoog", "Battery high"},
@@ -578,7 +648,9 @@ void rbClear() { portENTER_CRITICAL(&rbMux); rbTail = rbHead; portEXIT_CRITICAL(
 // ===========================================================================
 //  Bluetooth naar de CHX
 // ===========================================================================
+#if !BOARD_S3
 BluetoothSerial bt;
+#endif
 extern uint8_t cfgMode;
 String  cfgPin;
 String  forcedPin;                      // met de PIN-knop gekozen; geldt tot er een verbinding mee gelukt is
@@ -593,6 +665,7 @@ String  slotPin[2];
 int     lastSlot = 0;
 volatile int authResult = -1;
 
+#if !BOARD_S3
 struct Attempt { int channel; esp_spp_sec_t sec; const char* desc; };
 const Attempt TRIES[] = {
   {1, (esp_spp_sec_t)(ESP_SPP_SEC_AUTHENTICATE | ESP_SPP_SEC_ENCRYPT), "kanaal 1, met PIN"},
@@ -601,12 +674,14 @@ const Attempt TRIES[] = {
 };
 const int NTRY = sizeof(TRIES) / sizeof(TRIES[0]);
 
+#endif
 String macStr(const uint8_t* m) {
   char s[18];
   sprintf(s, "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
   return String(s);
 }
 
+#if !BOARD_S3
 void onAuth(boolean ok) {
   authResult = ok ? 1 : 0;
   LOG(ok ? LG("Koppelen gelukt", "Pairing OK") : LG("Koppelen MISLUKT (PIN/methode)", "Pairing FAILED (PIN/method)"));
@@ -625,7 +700,11 @@ void sppEvent(esp_spp_cb_event_t ev, esp_spp_cb_param_t* p) {
   }
 }
 
+#endif   // !BOARD_S3
 void clearBonds() {
+#if BOARD_S3
+  int n = 0;
+#else
   int n = esp_bt_gap_get_bond_device_num();
   if (n > 0) {
     esp_bd_addr_t list[16];
@@ -633,6 +712,7 @@ void clearBonds() {
     esp_bt_gap_get_bond_device_list(&n, list);
     for (int i = 0; i < n; i++) esp_bt_gap_remove_bond_device(list[i]);
   }
+#endif
   prefs.remove("try");
   prefs.remove("mac");                              // ook een eerder gevonden adres vergeten
   prefs.remove("mac2"); prefs.remove("pin2"); prefs.remove("slot"); prefs.remove("pinf");
@@ -644,6 +724,11 @@ void clearBonds() {
 }
 
 void linkBegin() {
+#if BOARD_S3
+  cfgMode = prefs.getUChar("btmode", 0);
+  if (cfgMode > 2) cfgMode = 0;
+  LOG(LG("Zoeken via: %s", "Searching via: %s"), cfgMode == 1 ? "BLE" : cfgMode == 2 ? "Wi-Fi" : "BLE + Wi-Fi");
+#else
   cfgPin = prefs.getString("pin", DEF_PIN);
   cfgSsp = prefs.getBool("ssp", DEF_SSP);
   if (prefs.getBytes("mac", cfgMac, 6) != 6) memcpy(cfgMac, DEF_MAC, 6);
@@ -685,9 +770,11 @@ void linkBegin() {
     btSetPin(bt, cfgPin.c_str());
   }
   LOG(LG("CHX %s, %s", "Adapter %s, %s"), macStr(cfgMac).c_str(), cfgSsp ? "SSP" : ("PIN " + cfgPin).c_str());
+#endif
 }
 
 bool nameMatches(String n);
+#if !BOARD_S3
 
 // Probeert de drie verbindingsmanieren op een bepaald adres
 bool classicTry(uint8_t* mac) {
@@ -798,6 +885,7 @@ bool classicConnect() {
   useLinkPin(cfgPin);
   return false;
 }
+#endif   // !BOARD_S3
 
 
 // ---------------------------------------------------------------- BLE
@@ -810,8 +898,14 @@ static BLERemoteCharacteristic* bleTx = nullptr;
 static bool bleTxResp = false;
 static BLEAdvertisedDevice* bleTarget = nullptr;
 static volatile int activeLink = 0;      // 0 = geen, 1 = klassiek, 2 = BLE
-uint8_t cfgMode = 0;                     // 0 = klassieke Bluetooth, 1 = BLE (nooit beide: te weinig geheugen)
+static uint8_t deadKind = 0;             // Hosyond: soort die wel verbond maar niet antwoordde
+static char linkName[48] = "";           // Hosyond: naam van de adapter waarmee hij verbonden is
+uint8_t cfgMode = 0;                     // Hosyond: 0 = automatisch, 1 = BLE, 2 = Wi-Fi. CYD: 0 = klassieke Bluetooth, 1 = BLE (nooit beide: te weinig geheugen)
+#if BOARD_S3
+static const char* MODE_TXT[] = {"Auto", "BLE", "Wi-Fi"};
+#else
 static const char* MODE_TXT[] = {"Klassiek", "BLE"};
+#endif
 
 static void bleNotify(BLERemoteCharacteristic*, uint8_t* data, size_t len, bool) {
   for (size_t i = 0; i < len; i++) rbPush((char)data[i]);
@@ -915,35 +1009,151 @@ bool bleConnect() {
   }
   if (!bleRx || !bleTx) { LOG(LG("BLE: geen ELM-dienst gevonden", "BLE: no ELM service found")); bleClient->disconnect(); return false; }
   bleTxResp = !bleTx->canWriteNoResponse();
+#if BOARD_S3
+  { String n = bleTarget->getName().c_str(); if (!n.length()) n = bleTarget->getAddress().toString().c_str();
+    LOCK(); strlcpy(linkName, n.c_str(), sizeof(linkName)); UNLOCK(); }
+#endif
   bleRx->registerForNotify(bleNotify);
+#if BOARD_S3
+  bleClient->updateConnParams(8, 12, 0, 400);          // vaker contact (10-15 ms): meer metingen per seconde
+#endif
   LOG(LG("CHX verbonden via BLE", "Adapter connected via BLE"));
   return true;
 }
 
+// ---------------------------------------------------------------- Wi-Fi-adapters (alleen Hosyond)
+// Zoekt zelf naar een open netwerk met een OBD-naam ("WiFi-OBDII", "V-LINK", ...); niets in te stellen.
+// BLE en Wi-Fi staan nooit tegelijk aan: samen zou Wi-Fi in de spaarstand moeten, en dat kost tot 100 ms per vraag.
+#if BOARD_S3
+#define OBD_IP    IPAddress(192, 168, 0, 10)       // meest gebruikte adres; eerst wordt het routeradres geprobeerd
+static const char* WIFI_NAMES[] = {"OBD", "ELM327", "V-LINK", "VLINK", "VGATE", "VEEPEAK", "KONNWEI"};
+static WiFiClient wobd;
+static volatile bool wifiUp = false;               // bijgehouden door de OBD-taak; het scherm leest alleen deze
+
+void bleStop() {
+  if (!bleInited) return;
+  if (bleClient && bleClient->isConnected()) bleClient->disconnect();
+  if (bleTarget) { delete bleTarget; bleTarget = nullptr; }
+  bleRx = bleTx = nullptr;
+  bleClient = nullptr;                             // deinit ruimt de client zelf op
+  BLEDevice::deinit(false);
+  bleInited = false;
+}
+void wifiStop() {
+  wifiUp = false;
+  wobd.stop();
+  if (WiFi.getMode() != WIFI_OFF) { WiFi.disconnect(true); WiFi.mode(WIFI_OFF); }
+}
+bool wifiNameMatches(String n) {
+  n.toUpperCase();
+  for (auto* x : WIFI_NAMES) if (n.indexOf(x) >= 0) return true;
+  return false;
+}
+// netwerken zoeken; geeft de naam van de sterkste open OBD-adapter
+bool wifiFind(String& ssid, int maxLog) {
+  bleStop();
+  WiFi.persistent(false);                          // niets in het flashgeheugen
+  WiFi.setAutoReconnect(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  int n = WiFi.scanNetworks(false, false, false, 150), best = -1000, logged = 0;
+  for (int i = 0; i < n; i++) {
+    String s = WiFi.SSID(i);
+    bool obd = wifiNameMatches(s), open = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+    if (!obd) continue;
+    if (logged++ < maxLog || !open) LOG("Wi-Fi '%s' %d dBm%s", s.c_str(), (int)WiFi.RSSI(i), open ? " <-" : LG(" (wachtwoord nodig)", " (needs a password)"));
+    if (open && WiFi.RSSI(i) > best) { best = WiFi.RSSI(i); ssid = s; }
+  }
+  WiFi.scanDelete();
+  return best > -1000;
+}
+bool wifiConnect() {
+  setConn(LG("Wi-Fi zoeken...", "Searching Wi-Fi..."), C_GREY);
+  String ssid;
+  if (!wifiFind(ssid, 1)) { LOG(LG("Wi-Fi: geen OBD-adapter gezien", "Wi-Fi: no OBD adapter seen")); wifiStop(); return false; }
+  setConn(LG("Wi-Fi verbinden...", "Connecting Wi-Fi..."), C_GREY);
+  WiFi.begin(ssid.c_str());
+  for (int i = 0; i < 100 && WiFi.status() != WL_CONNECTED && !restartReq && !scanReq; i++) vTaskDelay(pdMS_TO_TICKS(100));
+  if (WiFi.status() == WL_CONNECTED) {
+    IPAddress gw = WiFi.gatewayIP();
+    for (uint16_t port : {35000, 23})
+      for (int k = 0; k < 2; k++) {
+        IPAddress ip = k ? OBD_IP : gw;
+        if ((k && ip == gw) || (!k && ip == IPAddress(0, 0, 0, 0)) || restartReq || scanReq) continue;
+        if (!wobd.connect(ip, port, 1500)) continue;
+        wobd.setNoDelay(true);
+        LOCK(); strlcpy(linkName, ssid.c_str(), sizeof(linkName)); UNLOCK();
+        LOG(LG("Verbonden via Wi-Fi (%s:%u)", "Connected via Wi-Fi (%s:%u)"), ip.toString().c_str(), (unsigned)port);
+        wifiUp = true;
+        return true;
+      }
+  }
+  LOG(LG("Wi-Fi: '%s' geeft geen verbinding", "Wi-Fi: '%s' does not connect"), ssid.c_str());
+  wifiStop();
+  return false;
+}
+#endif
+
 // ---------------------------------------------------------------- algemeen
 bool linkUp() {
+#if BOARD_S3
+  if (activeLink == 3) return wifiUp;
+#else
   if (activeLink == 1) return bt.connected();
+#endif
   if (activeLink == 2) return bleClient && bleClient->isConnected() && bleTx;
   return false;
 }
 void linkDisconnect() {
+#if BOARD_S3
+  if (activeLink == 3) wifiStop();
+#else
   if (activeLink == 1) bt.disconnect();
-  else if (activeLink == 2 && bleClient) bleClient->disconnect();
+#endif
+  if (activeLink == 2 && bleClient) bleClient->disconnect();
   activeLink = 0;
 }
 bool linkConnect() {
   activeLink = 0;
+#if BOARD_S3
+  // automatisch: eerst de soort die de vorige keer werkte, dan de andere
+  static uint8_t lastKind = prefs.getUChar("lnk", 2);              // 2 = BLE, 3 = Wi-Fi
+  uint8_t first = cfgMode == 1 ? 2 : (cfgMode == 2 ? 3 : deadKind ? 5 - deadKind : lastKind);
+  deadKind = 0;
+  for (int k = 0; k < (cfgMode ? 1 : 2) && !restartReq && !scanReq; k++) {
+    uint8_t kind = k ? 5 - first : first;
+    bool ok;
+    if (kind == 2) { wifiStop(); ok = bleConnect(); } else ok = wifiConnect();
+    if (!ok) continue;
+    activeLink = kind;
+    if (kind != lastKind) { lastKind = kind; prefs.putUChar("lnk", kind); }
+    return true;
+  }
+#else
   if (cfgMode == 0 && classicConnect()) { activeLink = 1; return true; }
   if (cfgMode == 1 && bleConnect()) { activeLink = 2; return true; }
-  setConn(LG("CHX niet bereikbaar", "Adapter not reachable"), C_ORANGE);
+#endif
+  setConn(LG("Adapter niet bereikbaar", "Adapter not reachable"), C_ORANGE);
   return false;
 }
 void linkWrite(const String& s) {
+#if BOARD_S3
+  if (activeLink == 3) wobd.write((const uint8_t*)s.c_str(), s.length());
+#else
   if (activeLink == 1) bt.print(s);
-  else if (activeLink == 2 && bleTx) bleTx->writeValue((uint8_t*)s.c_str(), s.length(), bleTxResp);
+#endif
+  if (activeLink == 2 && bleTx) bleTx->writeValue((uint8_t*)s.c_str(), s.length(), bleTxResp);
 }
 void linkPump() {
+#if BOARD_S3
+  if (activeLink == 3) {
+    while (wobd.available()) rbPush((char)wobd.read());
+    static uint32_t chk = 0;
+    if (millis() - chk > 500) { chk = millis(); if (WiFi.status() != WL_CONNECTED || !wobd.connected()) wifiUp = false; }
+  }
+#else
   if (activeLink == 1) while (bt.available()) rbPush((char)bt.read());
+#endif
   // BLE vult de buffer zelf via notify
 }
 
@@ -951,6 +1161,21 @@ void linkPump() {
 void doScan() {
   linkDisconnect();
   setConn(LG("Scannen...", "Scanning..."), C_GREY);
+#if BOARD_S3
+  if (cfgMode != 2) {
+    bool found;
+    wifiStop();
+    int cnt = bleScan(6, false, 3, found);
+    LOG(LG("BLE: %d app., OBD-dongle %s", "BLE: %d dev., OBD adapter %s"), cnt, found ? LG("GEZIEN", "SEEN") : LG("niet gezien", "not seen"));
+  }
+  if (cfgMode != 1) {
+    String id;
+    LOG(LG("Wi-Fi: OBD-adapter %s", "Wi-Fi: OBD adapter %s"), wifiFind(id, 3) ? LG("GEZIEN", "SEEN") : LG("niet gezien", "not seen"));
+    wifiStop();
+  }
+  setConn(LG("Scan klaar", "Scan done"), C_GREY);
+  connHoldUntil = millis() + 20000;
+#else
   if (cfgMode == 1) {
     bool found;
     int cnt = bleScan(6, false, 3, found);
@@ -975,6 +1200,7 @@ void doScan() {
   LOG(LG("Klassiek: %d app., CHX-adres %s", "Classic: %d dev., adapter address %s"), n, macSeen ? LG("GEZIEN", "SEEN") : LG("niet gezien", "not seen"));
   setConn(LG("Scan klaar", "Scan done"), C_GREY);
   connHoldUntil = millis() + 20000;          // 20 s tijd om te lezen
+#endif
 }
 
 // ===========================================================================
@@ -1153,6 +1379,14 @@ bool elmInit() {
   elmCmd("ATZ", 3000);
   delay(300);
   { String v = elmCmd("ATI", 1500); LOCK(); elmVersion = v; UNLOCK(); }
+#if BOARD_S3
+  if (!elmVersion.length()) {                          // verbonden, maar geen ELM327: loslaten en de andere soort proberen
+    LOG(LG("Adapter antwoordt niet", "Adapter does not answer"));
+    deadKind = activeLink;
+    linkDisconnect();
+    return false;
+  }
+#endif
   elmCmd("ATE0"); elmCmd("ATL0"); elmCmd("ATS0"); elmCmd("ATH0");
   elmCmd("ATAT1");
   LOG("ELM: %s", elmVersion.c_str());
@@ -1166,7 +1400,26 @@ bool elmInit() {
   uint8_t d0[4]; int n0;
   bool ok = parseResp(r, "4100", d0, 4, n0) && n0 == 4;
   if (!ok) {
+#if BOARD_S3
+    // Goedkope adapters vinden de K-lijn van oudere auto's vaak niet met automatisch zoeken. Dan elk protocol apart:
+    // 3 = ISO 9141-2, 4/5 = KWP2000, 6-9 = CAN, 1/2 = J1850. Het bekende protocol blijft bewaard (contact kan uit staan).
+    static uint8_t miss = 0;
+    if (!quietBoot && (!sp || ++miss % 3 == 0)) {
+      for (char p : {'0', '3', '5', '4', '6', '8', '7', '9', '1', '2'}) {
+        if ((p == '0' && !sp) || p - '0' == sp) continue;
+        if (!linkUp() || restartReq || scanReq) break;
+        char c[8]; snprintf(c, sizeof(c), "ATSP%c", p);
+        setConn(String(LG("Protocol zoeken: ", "Trying protocol: ")) + p, C_GREY);
+        elmCmd(c);
+        r = elmCmd("0100", 12000);
+        if (parseResp(r, "4100", d0, 4, n0) && n0 == 4) { ok = true; miss = 0; break; }
+      }
+    }
+#else
     if (sp) prefs.putUChar("proto", 0);
+#endif
+  }
+  if (!ok) {
     LOG("ECU: %s", r.length() ? r.c_str() : LG("geen antwoord", "no answer"));
     setConn(LG("Geen antwoord ECU (contact aan?)", "No ECU answer (ignition on?)"), C_ORANGE);
     return false;
@@ -1358,6 +1611,13 @@ void updateShift() {
   float load = hasLoad ? vals[0x04] : -1;
   bool hard = (hasThr && thr >= HARD_THROTTLE) || (hasLoad && load >= HARD_LOAD) || (!hasThr && !hasLoad);
   shiftNow = rpm >= SHIFT_RPM && hard;
+#if BOARD_S3
+  // precies 1 piepje als de schakellamp aangaat; pas weer na het zakken van de toeren (geen geratel rond de grens)
+  static bool beepArmed = true;
+  if (setBeep > 0.5f && rpm > SHIFT_RPM - 2000) beepArm();
+  if (shiftNow && beepArmed) { beepArmed = false; if (setBeep > 0.5f) beepPlay((int)setBeepHz, (int)setBeepVol); }
+  else if (rpm < SHIFT_RPM - 200) beepArmed = true;
+#endif
 
   Advice cand = ADV_NONE;
   if (!shiftNow && hasThr && spd >= ECO_MIN_SPEED && thr >= 2) {
@@ -1761,26 +2021,32 @@ struct Setting {
   uint8_t group; const char* name; float* v;
   float mn, mx, step; uint8_t dec; const char* unit; const char* key;
 };
-static const char* SET_GROUPS[] = {"Schakellamp", "Waarschuwing", "Scherm", "Versnellingen", "Verbruik", "Onderhoud", "Sweep & dyno", "Banden", "Slapen", "Language / Taal"};
-#define SET_NGROUPS 10
+static const char* SET_GROUPS[] = {"Schakellamp", "Waarschuwing", "Scherm", "Versnellingen", "Verbruik", "Onderhoud", "Sweep & dyno", "Banden", "Slapen",
+#if BOARD_S3
+                                   "Geluid",
+#endif
+                                   "Language / Taal"};
+#define SET_NGROUPS (int)(sizeof(SET_GROUPS) / sizeof(SET_GROUPS[0]))
 static Setting SETTINGS[] = {
   {0, "1e versnelling",   &setShift[0], 3000, 8000, 100, 0, "rpm", "sh1"},
   {0, "2e versnelling",   &setShift[1], 3000, 8000, 100, 0, "rpm", "sh2"},
   {0, "3e versnelling",   &setShift[2], 3000, 8000, 100, 0, "rpm", "sh3"},
   {0, "4e versnelling",   &setShift[3], 3000, 8000, 100, 0, "rpm", "sh4"},
   {0, "5e versnelling",   &setShift[4], 3000, 8000, 100, 0, "rpm", "sh5"},
-  {0, "Versn. onbekend",  &setShiftDef, 3000, 8000, 100, 0, "rpm", "shd"},
+  {0, "Zonder versn.",  &setShiftDef, 3000, 8000, 100, 0, "rpm", "shd"},
   {1, "Rode zone vanaf",  &setRedZone,  4000, 8000, 100, 0, "rpm", "red"},
   {1, "Koud onder",       &setColdTemp,   30,   90,   5, 0, "*C",  "ctp"},
-  {1, "Koud: max toeren", &setColdRpm,  2000, 6000, 250, 0, "rpm", "crp"},
+  {1, "Koud: max rpm", &setColdRpm,  2000, 6000, 250, 0, "rpm", "crp"},
   {1, "Te heet vanaf",    &setHotTemp,    90,  125,   1, 0, "*C",  "hot"},
   {1, "Accu laag",        &setBattLow,  11.5f, 13.5f, 0.1f, 1, "V", "bal"},
   {1, "Accu hoog",        &setBattHigh, 14.0f, 16.0f, 0.1f, 1, "V", "bah"},
   {2, "Helderheid dag",   &setBlMax,      40,  255,   5, 0, "",    "bmx"},
+#if !BOARD_S3                                                // de Hosyond heeft geen lichtsensor
   {2, "Helderheid nacht", &setBlMin,       5,  200,   5, 0, "",    "bmn"},
   {2, "Auto dimmen",      &setDimAuto,     0,    1,   1, 0, "",    "dim"},
   {2, "Licht: dag",       &setLdrBright,   0, 4095,  10, 0, "",    "ldb"},
   {2, "Licht: nacht",     &setLdrDark,     0, 4095,  10, 0, "",    "ldd"},
+#endif
   {2, "Schermbeveil.",    &setSaverMin,    1,   60,   1, 0, "min", "svr"},
   {3, "1e versnelling",   &KMH_PER_1000[0], 2, 60, 0.1f, 1, "",    "g1"},
   {3, "2e versnelling",   &KMH_PER_1000[1], 2, 60, 0.1f, 1, "",    "g2"},
@@ -1808,11 +2074,25 @@ static Setting SETTINGS[] = {
   {7, "Fabriek velg",     &setStR,        12,   18,    1, 0, "inch", "str"},
   {8, "Slapen na",        &setSleepMin,    0,  120,    1, 0, "min", "slp"},
   {8, "Wekcontrole elke", &setWakeSec,     0,  600,   15, 0, "s",   "wks"},
-  {9, "Taal",             &setLang,        0,    1,    1, 0, "",    "lang"},
+  {BOARD_S3 ? 10 : 9, "Taal",             &setLang,        0,    1,    1, 0, "",    "lang"},
+#if BOARD_S3
+  {9, "Schakelpiep",      &setBeep,        0,    1,    1, 0, "",    "bep"},
+  {9, "Volume",           &setBeepVol,     1,   10,    1, 0, "",    "bpv"},
+  {9, "Toonhoogte",       &setBeepHz,   1000, 4000,  100, 0, "Hz",  "bph"},
+#endif
   {8, "Motor draait vanaf", &setWakeV,  12.6f, 14.0f, 0.1f, 1, "V",  "wkv"},
 };
 #define SET_N (int)(sizeof(SETTINGS) / sizeof(SETTINGS[0]))
 static float setDefaults[SET_N];
+static int groupPos(int g) {                                  // plaats in de rij: taal, (geluid,) schakellamp, ...
+  const int first = BOARD_S3 ? 2 : 1;                          // zoveel groepen achteraan de lijst komen vooraan
+  return g >= SET_NGROUPS - first ? SET_NGROUPS - 1 - g : g + first;
+}
+static int nextGroup(int g) {
+  int p = (groupPos(g) + 1) % SET_NGROUPS;
+  for (int i = 0; i < SET_NGROUPS; i++) if (groupPos(i) == p) return i;
+  return 0;
+}
 static int setGroup = SET_NGROUPS - 1;                       // begint op de taal, daarna groep 1
 
 void settingsLoad() {
@@ -1833,6 +2113,9 @@ void settingSet(int i, float v) {
   v = constrain(v, st.mn, st.mx);
   *st.v = v;
   prefs.putFloat(st.key, v);
+#if BOARD_S3
+  if (st.group == 9 && setBeep > 0.5f) beepPlay((int)setBeepHz, (int)setBeepVol);   // meteen laten horen
+#endif
 }
 void settingsDefaults() {
   for (int i = 0; i < SET_N; i++) { if (SETTINGS[i].v == &setLang) continue; *SETTINGS[i].v = setDefaults[i]; prefs.remove(SETTINGS[i].key); }
@@ -1974,7 +2257,7 @@ void readFreeze() {
     frzHave[i] = p && parseResp(r, pre, d, 8, n) && n >= p->bytes;
     if (frzHave[i]) frzVal[i] = p->fn(d);
   }
-  strncpy(frzDtc, code.c_str(), sizeof(frzDtc) - 1);
+  snprintf(frzDtc, sizeof(frzDtc), "%s", code.c_str());
   frzState = 2;
 }
 
@@ -2096,7 +2379,7 @@ void sdBegin() {
   if (!sdSpiStarted) { sdSPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS); sdSpiStarted = true; }
   // NIET automatisch formatteren: een exFAT-kaart (64 GB en groter) zou dan helemaal
   // geformatteerd worden. Dat duurt minuten (scherm lijkt vast) en wist alles.
-  if (!SD.begin(PIN_SD_CS, sdSPI, 20000000, "/sd", 2, false)) { SD.end(); strcpy(sdInfo, LG("geen kaart (of niet FAT32)", "no card (or not FAT32)")); if (!sdQuiet) LOG(LG("SD: geen kaart of niet leesbaar (FAT32 nodig)", "SD: no card or unreadable (needs FAT32)")); return; }
+  if (!SD.begin(PIN_SD_CS, sdSPI, 20000000, "/sd", 2, false)) { SD.end(); strcpy(sdInfo, LG("geen kaart", "no card")); if (!sdQuiet) LOG(LG("SD: geen kaart of niet leesbaar (FAT32 nodig)", "SD: no card or unreadable (needs FAT32)")); return; }
   if (!SD.exists("/HondaOBD")) SD.mkdir("/HondaOBD");
   uint32_t totMB = SD.totalBytes() / (1024 * 1024), usedMB = SD.usedBytes() / (1024 * 1024);
   uint32_t freeMB = totMB - usedMB;
@@ -2201,12 +2484,12 @@ static int csvCol(const String& header, const char* prefix) {
   return -1;
 }
 static float csvVal(const String& line, int col) {
-  if (col < 0) return NAN;
+  if (col < 0) return NO_VAL;
   int c = 0, start = 0;
-  while (c < col) { int p = line.indexOf(';', start); if (p < 0) return NAN; start = p + 1; c++; }
+  while (c < col) { int p = line.indexOf(';', start); if (p < 0) return NO_VAL; start = p + 1; c++; }
   int end = line.indexOf(';', start); if (end < 0) end = line.length();
   String v = line.substring(start, end); v.trim();
-  if (!v.length()) return NAN;
+  if (!v.length()) return NO_VAL;
   v.replace(',', '.');
   return v.toFloat();
 }
@@ -2251,10 +2534,10 @@ void replayLoad(int idx) {
     String line = f.readStringUntil('\n');
     int b = (int)((long)r * rpPoints / rows);
     float rpm = csvVal(line, cR), spd = csvVal(line, cS), tt = csvVal(line, cT), km = csvVal(line, cK);
-    if (!isnan(rpm)) { rpRpm[b] = max(rpRpm[b], (int16_t)rpm); rpMaxRpm = fmaxf(rpMaxRpm, rpm); }
-    if (!isnan(spd)) { rpSpd[b] = max(rpSpd[b], (int16_t)spd); rpMaxSpd = fmaxf(rpMaxSpd, spd); }
-    if (!isnan(tt)) rpDur = tt;
-    if (!isnan(km)) rpKm = km;
+    if (rpm > NO_VAL / 2) { rpRpm[b] = max(rpRpm[b], (int16_t)rpm); rpMaxRpm = fmaxf(rpMaxRpm, rpm); }
+    if (spd > NO_VAL / 2) { rpSpd[b] = max(rpSpd[b], (int16_t)spd); rpMaxSpd = fmaxf(rpMaxSpd, spd); }
+    if (tt > NO_VAL / 2) rpDur = tt;
+    if (km > NO_VAL / 2) rpKm = km;
     if ((r & 63) == 0) vTaskDelay(1);                    // andere taken laten werken
   }
   f.close();
@@ -2281,12 +2564,17 @@ static bool saverOn = false;             // schermbeveiliging actief
 static float ldrAvg = -1;
 // Lichtsensor een paar keer uitlezen en middelen (de eerste ADC-meting is vaak te hoog)
 int ldrSample() {
+#if BOARD_S3
+  return 0;                                            // geen lichtsensor
+#else
   long sum = 0;
   analogRead(PIN_LDR);                                 // eerste meting weggooien
   for (int i = 0; i < 8; i++) { sum += analogRead(PIN_LDR); delayMicroseconds(200); }
   return (int)(sum / 8);
+#endif
 }
 int ldrToBrightness(float v) {
+  if (BOARD_S3) return BL_MAX;
   float f = (v - LDR_BRIGHT) / (float)max(LDR_DARK - LDR_BRIGHT, 1);   // 0 = licht, 1 = donker
   f = constrain(f, 0.0f, 1.0f);
   return BL_MAX - (int)(f * (BL_MAX - BL_MIN));
@@ -2297,7 +2585,7 @@ void dimPrime() {
   ldrRaw = ldrSample();
   ldrAvg = ldrRaw;
   blTarget = setDimAuto > 0.5f ? ldrToBrightness(ldrAvg) : BL_MAX;
-  Serial.printf(LG("Lichtsensor bij start: %d -> helderheid %d\n", "Light sensor at boot: %d -> brightness %d\n"), ldrRaw, blTarget);
+  if (!BOARD_S3) Serial.printf(LG("Lichtsensor bij start: %d -> helderheid %d\n", "Light sensor at boot: %d -> brightness %d\n"), ldrRaw, blTarget);
 }
 
 void dimTick() {
@@ -2447,6 +2735,18 @@ void fitText(const String& s, int x, int y, Font f, uint16_t col, textdatum_t d,
     else { aaTextD(&AF_S, s.c_str(), x, y - 1, col, d); return; }
   }
   txt(s, x, y, f, col, d, sh);
+}
+// Namen in een lijst: op 1 pagina allemaal even groot. De langste naam bepaalt de maat (rowNeed); bij een nieuwe
+// pagina meet render() eerst een keer, zodat er niets verspringt.
+static uint8_t rowLvl = 0;                      // 0 = gewoon, 1 = kleiner, 2 = kleinste
+static volatile uint8_t rowNeed = 0;
+void rowLabel(const String& s, int x, int y, Font f, uint16_t col, int maxW) {
+  uint8_t n = f == F_12 ? 0 : 1;
+  while (n < 2 && textW(s, n ? F_9 : F_12) > maxW) n++;
+  if (n > rowNeed) rowNeed = n;
+  if (rowLvl > n) n = rowLvl;
+  if (n == 2) aaTextD(&AF_S, s.c_str(), x, y - 1, col, textdatum_t::baseline_left);
+  else textAt(s, x, y, n ? F_9 : F_12, col);
 }
 void centerTextAt(const String& s, int x, int y, Font f, uint16_t col, bool sh = false, int maxW = W - 8) { fitText(s, x, y, f, col, textdatum_t::baseline_center, maxW, sh); }
 void centerText(const String& s, int y, Font f, uint16_t col, bool sh = false)      { centerTextAt(s, W / 2, y, f, col, sh); }
@@ -3136,7 +3436,7 @@ void drawS2k() {
 
 void drawRow(int y, const char* name, const String& v, const char* unit, uint16_t col) {
   int uw = unitW(unit, F_12);
-  fitText(name, 6, y, F_12, C_GREY, textdatum_t::baseline_left, 314 - uw - (uw ? 6 : 0) - textW(v, F_B12) - 14);
+  rowLabel(name, 6, y, F_12, C_GREY, 314 - uw - (uw ? 6 : 0) - textW(v, F_B12) - 14);
   rightText(v, 314 - uw - (uw ? 6 : 0), y, F_B12, col, true);
   drawUnit(unit, 314 - uw, y, F_12, C_GREY);
   cv.drawFastHLine(6, YY(y + 9), 308, C_DKGREY);
@@ -3215,22 +3515,29 @@ void drawButton(int x, int y, const String& s, uint16_t col) {
 void drawConn() {
   drawHeader(LG("Verbinding", "Connection"));
   bool up = linkUp();
-  textAt(LG("CHX:", "OBD:"), 8, 52, F_9, C_GREY);
-  String st = up ? String(elmReady ? LG("verbonden, ECU ok", "connected, ECU ok") : LG("verbonden", "connected")) + (activeLink == 2 ? " (BLE)" : LG(" (klassiek)", " (classic)"))
+  textAt(LG(BOARD_S3 ? "OBD:" : "CHX:", "OBD:"), 8, 52, F_9, C_GREY);
+  String st = up ? String(elmReady ? LG("verbonden, ECU ok", "connected, ECU ok") : LG("verbonden", "connected")) + (activeLink == 3 ? " (Wi-Fi)" : activeLink == 2 ? " (BLE)" : LG(" (klassiek)", " (classic)"))
                  : String(LG("niet verbonden", "not connected"));
   textAt(st, 58, 52, F_B9, up ? C_GREEN : C_ORANGE);
+#if BOARD_S3
+  fitText(up ? String(linkName) : String(LG("Zoekt via ", "Searching via ")) + (cfgMode ? MODE_TXT[cfgMode] : "BLE + Wi-Fi"),
+          8, 72, F_9, C_TEXT, textdatum_t::baseline_left, 304);
+  const int logRows = 8;
+#else
+  const int logRows = 5;
   textAt((macSet(cfgMac) ? macStr(cfgMac) : String(LG("nog geen dongle", "no adapter yet"))) + "  " + (cfgSsp ? String("SSP") : String("PIN ") + String(cfgPin)) + "  " + tr(MODE_TXT[cfgMode]),
          8, 72, F_9, C_TEXT);
+#endif
   textAt(protoName.length() ? protoName : connStatus, 8, 92, F_9, C_TEXT);
 
-  // logboek: laatste 5 regels
-  cv.fillRect(4, YY(100), 312, 62, C_BLACK);
-  cv.drawRect(4, YY(100), 312, 62, C_DKGREY);
+  // logboek: de laatste regels
+  cv.fillRect(4, YY(100), 312, logRows * 11 + 7, C_BLACK);
+  cv.drawRect(4, YY(100), 312, logRows * 11 + 7, C_DKGREY);
   cv.setFont(&fonts::Font0);
   cv.setTextDatum(textdatum_t::top_left);
   cv.setTextColor(C_GREY);
   if (xSemaphoreTake(logMtx, pdMS_TO_TICKS(20)) == pdTRUE) {
-    int show = logC < 5 ? logC : 5;
+    int show = logC < logRows ? logC : logRows;
     for (int k = 0; k < show; k++) {
       String l = logL[(logH - show + k + LOGN) % LOGN];
       if (l.length() > 51) l = l.substring(0, 51);
@@ -3239,11 +3546,13 @@ void drawConn() {
     xSemaphoreGive(logMtx);
   }
 
+#if !BOARD_S3
   drawButton(BTN_X[0], BTN_Y1, "PIN " + cfgPin, C_HONDA);
   drawButton(BTN_X[1], BTN_Y1, cfgSsp ? LG("SSP aan", "SSP on") : LG("SSP uit", "SSP off"), C_HONDA);
   drawButton(BTN_X[2], BTN_Y1, LG("Wis kopp.", "Unpair"), C_HONDA);
+#endif
   drawButton(BTN_X[0], BTN_Y2, "Scan", C_HONDA);
-  drawButton(BTN_X[1], BTN_Y2, String("BT: ") + tr(MODE_TXT[cfgMode]), C_HONDA);
+  drawButton(BTN_X[1], BTN_Y2, String(BOARD_S3 ? "Via: " : "") + tr(MODE_TXT[cfgMode]), C_HONDA);
   drawButton(BTN_X[2], BTN_Y2, LG("Draai", "Rotate"), C_HONDA);
 }
 
@@ -3257,7 +3566,7 @@ void accelColumn(int cx, const char* title, const String& status, uint16_t sc,
   seg7Draw(tt.c_str(), cx - 4, 88, 28, tc);
   textAt("s", cx - 4 + w / 2 + 3, 102, F_9, C_GREY);
   centerTextAt(status, cx, 126, F_9, sc, false, 100);
-  centerTextAt(best > 0 ? String("Rec. " + String(best, 2)) : String(LG("geen record", "no record")), cx, 148, F_B9, C_HONDA, false, 100);
+  centerTextAt(best > 0 ? String("Rec. " + String(best, 2)) : String("Rec. --"), cx, 148, F_B9, C_HONDA, false, 100);
 }
 
 void drawAccel() {
@@ -3267,33 +3576,33 @@ void drawAccel() {
   // 0-100
   String st; uint16_t sc = C_TEXT, tc = C_GREY; float shown = 0; bool show = false;
   switch (accState) {
-    case ACC_WAIT:  st = elmReady ? LG("Eerst stilstaan", "Stop first") : LG("Niet verbonden", "Not connected"); sc = C_GREY; break;
-    case ACC_READY: st = LG("Klaar: rij weg!", "Ready: go!"); sc = C_GREEN; break;
+    case ACC_WAIT:  st = elmReady ? LG("Stilstaan", "Stop first") : "Offline"; sc = C_GREY; break;
+    case ACC_READY: st = LG("Klaar: rij!", "Ready: go!"); sc = C_GREEN; break;
     case ACC_RUN:   st = LG("Meten...", "Measuring..."); sc = C_YELLOW; tc = C_WHITE; show = true;
                     shown = frameMs > accStart ? (frameMs - accStart) / 1000.0f : 0; break;
-    case ACC_DONE:  st = accNewBest ? LG("Nieuw record!", "New record!") : LG("Gemeten", "Measured"); sc = accNewBest ? C_GREEN : C_TEXT;
+    case ACC_DONE:  st = accNewBest ? LG("Record!", "Record!") : LG("Gemeten", "Measured"); sc = accNewBest ? C_GREEN : C_TEXT;
                     tc = accNewBest ? C_GREEN : C_HONDA; shown = accResult; show = true; break;
   }
   accelColumn(53, "0-100", st, sc, shown, show, tc, accBest);
   // 80-120
   sc = C_TEXT; tc = C_GREY; shown = 0; show = false;
   switch (acc2State) {
-    case A2_WAIT:  st = elmReady ? LG("Eerst onder 80", "First below 80") : LG("Niet verbonden", "Not connected"); sc = C_GREY; break;
+    case A2_WAIT:  st = elmReady ? LG("Onder 80", "Below 80") : "Offline"; sc = C_GREY; break;
     case A2_ARMED: st = LG("Klaar: gas!", "Ready: go!"); sc = C_GREEN; break;
     case A2_RUN:   st = LG("Meten...", "Measuring..."); sc = C_YELLOW; tc = C_WHITE; show = true;
                    shown = frameMs > acc2Start ? (frameMs - acc2Start) / 1000.0f : 0; break;
-    case A2_DONE:  st = acc2NewBest ? LG("Nieuw record!", "New record!") : LG("Gemeten", "Measured"); sc = acc2NewBest ? C_GREEN : C_TEXT;
+    case A2_DONE:  st = acc2NewBest ? LG("Record!", "Record!") : LG("Gemeten", "Measured"); sc = acc2NewBest ? C_GREEN : C_TEXT;
                    tc = acc2NewBest ? C_GREEN : C_HONDA; shown = acc2Result; show = true; break;
   }
   accelColumn(160, "80-120", st, sc, shown, show, tc, acc2Best);
   // 100-200
   sc = C_TEXT; tc = C_GREY; shown = 0; show = false;
   switch (acc3State) {
-    case A3_WAIT:  st = elmReady ? LG("Eerst onder 100", "First below 100") : LG("Niet verbonden", "Not connected"); sc = C_GREY; break;
+    case A3_WAIT:  st = elmReady ? LG("Onder 100", "Below 100") : "Offline"; sc = C_GREY; break;
     case A3_ARMED: st = LG("Klaar: gas!", "Ready: go!"); sc = C_GREEN; break;
     case A3_RUN:   st = LG("Meten...", "Measuring..."); sc = C_YELLOW; tc = C_WHITE; show = true;
                    shown = frameMs > acc3Start ? (frameMs - acc3Start) / 1000.0f : 0; break;
-    case A3_DONE:  st = acc3NewBest ? LG("Nieuw record!", "New record!") : LG("Gemeten", "Measured"); sc = acc3NewBest ? C_GREEN : C_TEXT;
+    case A3_DONE:  st = acc3NewBest ? LG("Record!", "Record!") : LG("Gemeten", "Measured"); sc = acc3NewBest ? C_GREEN : C_TEXT;
                    tc = acc3NewBest ? C_GREEN : C_HONDA; shown = acc3Result; show = true; break;
   }
   accelColumn(266, "100-200", st, sc, shown, show, tc, acc3Best);
@@ -3331,8 +3640,8 @@ void drawDrag() {
       st = String((int)(drV[i] + 0.5f)) + " km/h" + (drNewBest[i] ? "  record!" : "");
       sc = drNewBest[i] ? C_GREEN : C_TEXT;
     } else switch (ds) {
-      case DR_WAIT:  st = elmReady ? LG("Eerst stilstaan", "Stop first") : LG("Niet verbonden", "Not connected"); sc = C_GREY; break;
-      case DR_READY: st = LG("Klaar: rij weg!", "Ready: go!"); sc = C_GREEN; break;
+      case DR_WAIT:  st = elmReady ? LG("Stilstaan", "Stop first") : "Offline"; sc = C_GREY; break;
+      case DR_READY: st = LG("Klaar: rij!", "Ready: go!"); sc = C_GREEN; break;
       case DR_RUN:   st = LG("Meten...", "Measuring..."); sc = C_YELLOW; tc = C_WHITE; show = true;
                      shown = frameMs > drStart ? (frameMs - drStart) / 1000.0f : 0; break;
       case DR_DONE:  st = "-"; sc = C_GREY; break;
@@ -3458,14 +3767,14 @@ void drawSettings() {
   for (int k = 0; k < n; k++) {
     Setting& st = SETTINGS[idx[k]];
     int y = SET_Y0 + k * SET_RH;
-        String v = (st.v == &setDimAuto || st.v == &setSweep) ? String(*st.v > 0.5f ? LG("aan", "on") : LG("uit", "off")) : String(*st.v, (unsigned int)st.dec);
+        String v = (st.v == &setDimAuto || st.v == &setSweep || st.v == &setBeep) ? String(*st.v > 0.5f ? LG("aan", "on") : LG("uit", "off")) : String(*st.v, (unsigned int)st.dec);
     if (st.v == &setLang) v = setLang > 0.5f ? "Nederlands" : "English";
     if ((st.v == &setSleepMin || st.v == &setWakeSec) && *st.v < 0.5f) v = LG("uit", "off");
     bool noUnit = (st.v == &setSleepMin || st.v == &setWakeSec) && *st.v < 0.5f;
     int uw = (st.unit[0] && !noUnit) ? unitW(st.unit, F_9) + 4 : 0;
-    rightText(v, 220 - uw, y + 20, F_B12, C_TEXT, true);
+    rightText(v, 220 - uw, y + 20, F_B9, C_TEXT, true);
     if (uw) drawUnit(st.unit, 222 - uw + 2, y + 20, F_9, C_GREY);
-    fitText(tr(st.name), 6, y + 19, F_9, C_GREY, textdatum_t::baseline_left, 220 - uw - textW(v, F_B12) - 12);
+    rowLabel(tr(st.name), 6, y + 19, F_9, C_GREY, 220 - uw - textW(v, F_B9) - 12);
     for (int bb = 0; bb < 2; bb++) {                          // - en +
       int bx = bb ? 276 : 228;
       cv.fillRoundRect(bx, YY(y + 2), 40, 23, 5, C_PANEL);
@@ -3478,7 +3787,7 @@ void drawSettings() {
   // onderbalk: groep wisselen (van pagina wisselen gaat via de kopbalk, net als elders)
   cv.fillRoundRect(4, YY(SET_BY + 1), 312, 28, 6, C_PANEL);
   cv.drawRoundRect(4, YY(SET_BY + 1), 312, 28, 6, C_HONDA);
-  String g = String(tr(SET_GROUPS[setGroup])) + "  " + String((setGroup + 1) % SET_NGROUPS + 1) + "/" + String(SET_NGROUPS);
+  String g = String(tr(SET_GROUPS[setGroup])) + "  " + String(groupPos(setGroup) + 1) + "/" + String(SET_NGROUPS);
   if (setGroup == 3) g = (gearRatio > 0) ? LG("Nu: ", "Now: ") + String(gearRatio, 1) + LG(" (tik)", " (tap)") : String(LG("Rij om te meten", "Drive to measure"));
   if (setGroup == 7) {                                       // laat zien hoeveel de snelheid wordt aangepast
     float pc = (tyreFactor() - 1) * 100;
@@ -3826,68 +4135,71 @@ void warnLamps(bool& cel, bool& batt) {
   }
 }
 
+static uint32_t rfKey = 0;                               // vaste laag, zie drawLayered(): 0 = niet gebruiken
+static inline bool dashBlink() { return rfKey ? (rfKey & 1) : (shiftNow && (frameMs / 110) % 2 == 0); }
 void drawEk9() {
   ekStyle(C_EK_FACE, 0x18C3, C_EK_RED, 1.0f);
-  cv.fillScreen(C_EK_BODY);
+  STAT cv.fillScreen(C_EK_BODY);
   bool hasRpm = valTime[0x0C], hasSpd = valTime[0x0D];
   float rpm = hasRpm ? rpmShown : 0;                          // vloeiend
   float spd = hasSpd ? spdShown : 0;
-  bool blink = shiftNow && (frameMs / 110) % 2 == 0;
+  bool blink = dashBlink();
   const uint16_t INK = 0x18C3;                                   // bijna zwart, iets zachter dan puur zwart
 
   // --- toerenteller (groot, links)
-  ekDial(EK_CX, EK_CY, EK_R, blink);
+  STAT ekDial(EK_CX, EK_CY, EK_R, blink);
   const float RF = EK_R - 5;                                     // straal van de plaat
-  aaArcBand(EK_CX, EK_CY, RF - 13, RF - 3, ekAng(RPM_SHIFT, RPM_MAX, 225, 270), ekAng(RPM_MAX, RPM_MAX, 225, 270), C_EK_RED);
-  ekTicks(EK_CX, EK_CY, RF - 3, RPM_MAX, 500, 2, 225, 270, 13, 7);
-  for (int k = 0; k <= (int)(RPM_MAX / 1000) && k < 10; k++) {
+  STAT aaArcBand(EK_CX, EK_CY, RF - 13, RF - 3, ekAng(RPM_SHIFT, RPM_MAX, 225, 270), ekAng(RPM_MAX, RPM_MAX, 225, 270), C_EK_RED);
+  STAT ekTicks(EK_CX, EK_CY, RF - 3, RPM_MAX, 500, 2, 225, 270, 13, 7);
+  STAT for (int k = 0; k <= (int)(RPM_MAX / 1000) && k < 10; k++) {
     float a = ekAng(k * 1000.0f, RPM_MAX, 225, 270) * DEG_TO_RAD;
     aaBlit(gTach[k], EK_CX + 68 * cosf(a), EK_CY - 68 * sinf(a), k * 1000 >= RPM_SHIFT ? C_EK_RED : INK);
   }
-  aaBlit(gX1000, EK_CX, EK_CY - 38, 0x4208);
+  STAT aaBlit(gX1000, EK_CX, EK_CY - 38, 0x4208);
   // LCD-venster met versnelling, iets verzonken
-  cv.fillRoundRect(EK_CX - 25, YY(EK_CY + 29), 50, 32, 5, 0x9CD3);
-  cv.fillRoundRect(EK_CX - 24, YY(EK_CY + 30), 48, 30, 4, 0x18C3);
-  cv.drawFastHLine(EK_CX - 21, YY(EK_CY + 31), 42, 0x0841);
+  STAT cv.fillRoundRect(EK_CX - 25, YY(EK_CY + 29), 50, 32, 5, 0x9CD3);
+  STAT cv.fillRoundRect(EK_CX - 24, YY(EK_CY + 30), 48, 30, 4, 0x18C3);
+  STAT cv.drawFastHLine(EK_CX - 21, YY(EK_CY + 31), 42, 0x0841);
   int g = elmReady ? currentGear() : 0;
   char gs[2] = {g > 0 ? (char)('0' + g) : '-', 0};
-  seg7Draw(gs, EK_CX, EK_CY + 45, 22, C_S2K_ORG, 0x3100);
-  aaBlit(gVersn, EK_CX, EK_CY + 70, 0x632C);
-  ekNeedle(EK_CX, EK_CY, ekAng(rpm, RPM_MAX, 225, 270), RF - 9, 16, 1.7f);
-  ekHub(EK_CX, EK_CY, 9);
-  ekGlassOver(EK_CX, EK_CY, RF);
+  DYN seg7Draw(gs, EK_CX, EK_CY + 45, 22, C_S2K_ORG, 0x3100);
+  STAT aaBlit(gVersn, EK_CX, EK_CY + 70, 0x632C);
+  DYN ekNeedle(EK_CX, EK_CY, ekAng(rpm, RPM_MAX, 225, 270), RF - 9, 16, 1.7f);
+  DYN ekHub(EK_CX, EK_CY, 9);
+  DYN ekGlassOver(EK_CX, EK_CY, RF);
 
   // --- snelheidsmeter (rechtsboven)
   const float SX = 268, SY = 74, SR = 46, SF = SR - 4;
-  ekDial(SX, SY, SR, false);
-  ekTicks(SX, SY, SF - 2, 180, 20, 2, 225, 270, 7, 4);
-  for (int i = 0; i < 5; i++) {
+  STAT ekDial(SX, SY, SR, false);
+  STAT ekTicks(SX, SY, SF - 2, 180, 20, 2, 225, 270, 7, 4);
+  STAT for (int i = 0; i < 5; i++) {
     float a = ekAng(i * 40, 180, 225, 270) * DEG_TO_RAD;
     aaBlit(gSpd[i], SX + (SF - 16) * cosf(a), SY - (SF - 16) * sinf(a), INK);
   }
-  aaBlit(gKmh, SX, SY + 21, 0x4208);
-  ekNeedle(SX, SY, ekAng(spd, 180, 225, 270), SF - 6, 8, 1.2f);
-  ekHub(SX, SY, 5);
-  ekGlassOver(SX, SY, SR - 5);
+  STAT aaBlit(gKmh, SX, SY + 21, 0x4208);
+  DYN ekNeedle(SX, SY, ekAng(spd, 180, 225, 270), SF - 6, 8, 1.2f);
+  DYN ekHub(SX, SY, 5);
+  DYN ekGlassOver(SX, SY, SR - 5);
 
   // --- temperatuurmeter (rechtsonder): C..H over een kwart cirkel
   const float TX = 268, TY = 192, TR = 36, TF = TR - 4;
-  ekDial(TX, TY, TR, false);
-  aaArcBand(TX, TY, TF - 10, TF - 3, ekAng(setHotTemp - 40, 80, 135, 90), 45, C_EK_RED);
-  ekTicks(TX, TY, TF - 3, 80, 20, 2, 135, 90, 7, 4);
-  aaBlit(gC, TX + (TF - 13) * cosf(135 * DEG_TO_RAD), TY - (TF - 13) * sinf(135 * DEG_TO_RAD) + 5, INK);
-  aaBlit(gH, TX + (TF - 13) * cosf(45 * DEG_TO_RAD), TY - (TF - 13) * sinf(45 * DEG_TO_RAD) + 5, C_EK_RED);
-  aaBlit(gTemp, TX, TY + 13, 0x4208);
+  STAT ekDial(TX, TY, TR, false);
+  STAT aaArcBand(TX, TY, TF - 10, TF - 3, ekAng(setHotTemp - 40, 80, 135, 90), 45, C_EK_RED);
+  STAT ekTicks(TX, TY, TF - 3, 80, 20, 2, 135, 90, 7, 4);
+  STAT aaBlit(gC, TX + (TF - 13) * cosf(135 * DEG_TO_RAD), TY - (TF - 13) * sinf(135 * DEG_TO_RAD) + 5, INK);
+  STAT aaBlit(gH, TX + (TF - 13) * cosf(45 * DEG_TO_RAD), TY - (TF - 13) * sinf(45 * DEG_TO_RAD) + 5, C_EK_RED);
+  STAT aaBlit(gTemp, TX, TY + 13, 0x4208);
   float ct = valTime[0x05] ? tmpShown : 40;
-  ekNeedle(TX, TY, ekAng(ct - 40, 80, 135, 90), TF - 6, 5, 1.1f);
-  ekHub(TX, TY, 4);
-  ekGlassOver(TX, TY, TR - 5);
+  DYN ekNeedle(TX, TY, ekAng(ct - 40, 80, 135, 90), TF - 6, 5, 1.1f);
+  DYN ekHub(TX, TY, 4);
+  DYN ekGlassOver(TX, TY, TR - 5);
 
   // --- waarschuwingslampjes in de hoeken + status
   bool cel, batt; warnLamps(cel, batt);
-  s2kCel(22, 226, cel);
-  s2kBatt(198, 228, batt);
-  if (!elmReady) txt(connStatus, 4, 12, F_9, C_S2K_ORG, textdatum_t::baseline_left);
+  DYN s2kCel(22, 226, cel);
+  DYN s2kBatt(198, 228, batt);
+  if (!(layer & 2)) {}
+  else if (!elmReady) txt(connStatus, 4, 12, F_9, C_S2K_ORG, textdatum_t::baseline_left);
   else if (coldWarn()) txt(LG("MOTOR NOG KOUD", "ENGINE STILL COLD"), 4, 12, F_B9, C_CYAN, textdatum_t::baseline_left);
 }
 
@@ -3908,56 +4220,58 @@ void fdBars(int x, int yBase, float pct, bool valid, int redFrom) {
   }
 }
 void drawFd2() {
-  cv.fillScreen(C_BLACK);
-  bool blink = shiftNow && (frameMs / 110) % 2 == 0;
+  STAT cv.fillScreen(C_BLACK);
+  bool blink = dashBlink();
   float rpm = valTime[0x0C] ? rpmShown : 0;
 
   // ---- bovenste laag: digitale snelheid
-  cv.fillRoundRect(6, YY(4), 308, 80, 10, 0x0002);
-  cv.drawRoundRect(6, YY(4), 308, 80, 10, 0x0110);
-  if (elmReady && valTime[0x0D]) {
+  STAT cv.fillRoundRect(6, YY(4), 308, 80, 10, 0x0002);
+  STAT cv.drawRoundRect(6, YY(4), 308, 80, 10, 0x0110);
+  if (!(layer & 2)) {}
+  else if (elmReady && valTime[0x0D]) {
     char sb[5]; snprintf(sb, sizeof(sb), "%3d", (int)vals[0x0D]);
     seg7Draw(sb, 148, 44, 54, C_FD_ICE, 0x0004, 0x0110);
   } else {
     seg7Draw("   ", 148, 44, 54, 0, 0x0004);
     txt(connStatus, 160, 50, F_B9, C_FD_BLUE, textdatum_t::baseline_center);
   }
-  cv.setFont(&fonts::Font0); cv.setTextSize(1);
-  cv.setTextDatum(textdatum_t::top_left); cv.setTextColor(C_FD_BLUE);
-  cv.drawString("km/h", 221, YY(66));                   // klein, tussen de cijfers en de gasbalkjes
+  STAT cv.setFont(&fonts::Font0); STAT cv.setTextSize(1);
+  STAT cv.setTextDatum(textdatum_t::top_left); STAT cv.setTextColor(C_FD_BLUE);
+  STAT cv.drawString("km/h", 221, YY(66));                   // klein, tussen de cijfers en de gasbalkjes
   // links temperatuur, rechts gas, als oplopende balkjes
   float ct = valTime[0x05] ? tmpShown : 40;
-  fdBars(18, 72, (ct - TEMP_BAR_MIN) * 100.0f / (TEMP_BAR_MAX - TEMP_BAR_MIN), valTime[0x05], 7);
-  fdBars(248, 72, valTime[0x11] ? relThrottle() : 0, valTime[0x11], 8);
-  cv.setFont(&fonts::Font0); cv.setTextDatum(textdatum_t::top_center); cv.setTextColor(0x0319);
-  cv.drawString("TEMP", 44, YY(10)); cv.drawString(LG("GAS", "THR"), 274, YY(10));
+  DYN fdBars(18, 72, (ct - TEMP_BAR_MIN) * 100.0f / (TEMP_BAR_MAX - TEMP_BAR_MIN), valTime[0x05], 7);
+  DYN fdBars(248, 72, valTime[0x11] ? relThrottle() : 0, valTime[0x11], 8);
+  STAT cv.setFont(&fonts::Font0); STAT cv.setTextDatum(textdatum_t::top_center); STAT cv.setTextColor(0x0319);
+  STAT cv.drawString("TEMP", 44, YY(10)); STAT cv.drawString(LG("GAS", "THR"), 274, YY(10));
   // gloeiende lijn tussen de lagen
-  for (int i = 0; i < 4; i++) cv.drawFastHLine(20 + i * 6, YY(88 + (i & 1)), 280 - i * 12, i < 2 ? 0x0010 : 0x0219);
-  cv.drawFastHLine(40, YY(88), 240, C_FD_BLUE);
+  STAT for (int i = 0; i < 4; i++) cv.drawFastHLine(20 + i * 6, YY(88 + (i & 1)), 280 - i * 12, i < 2 ? 0x0010 : 0x0219);
+  STAT cv.drawFastHLine(40, YY(88), 240, C_FD_BLUE);
 
   // ---- onderste laag: toerenteller
   const float kCx = 160, kCy = 236, kA0 = 170, kSw = 160;
   uint16_t ring = blink ? C_RED : C_FD_BLUE;
-  aaArcBand(kCx, kCy, 127, 143, kA0 + 2, kA0 - kSw - 2, blink ? 0x3000 : 0x0008);   // gloed
-  aaArcBand(kCx, kCy, 132, 138, kA0, kA0 - kSw, ring);
-  aaArcBand(kCx, kCy, 118, 127, ekAng(RPM_SHIFT, RPM_MAX, kA0, kSw), kA0 - kSw, C_EK_RED);
+  STAT aaArcBand(kCx, kCy, 127, 143, kA0 + 2, kA0 - kSw - 2, blink ? 0x3000 : 0x0008);   // gloed
+  STAT aaArcBand(kCx, kCy, 132, 138, kA0, kA0 - kSw, ring);
+  STAT aaArcBand(kCx, kCy, 118, 127, ekAng(RPM_SHIFT, RPM_MAX, kA0, kSw), kA0 - kSw, C_EK_RED);
   ekStyle(C_BLACK, 0xE73C, C_EK_RED, 0);
-  ekTicks(kCx, kCy, 128, RPM_MAX, 500, 2, kA0, kSw, 10, 5);
-  for (int k = 0; k <= (int)(RPM_MAX / 1000) && k < 10; k++) {
+  STAT ekTicks(kCx, kCy, 128, RPM_MAX, 500, 2, kA0, kSw, 10, 5);
+  STAT for (int k = 0; k <= (int)(RPM_MAX / 1000) && k < 10; k++) {
     float a = ekAng(k * 1000.0f, RPM_MAX, kA0, kSw) * DEG_TO_RAD;
     aaBlit(gTach[k], kCx + 106 * cosf(a), kCy - 106 * sinf(a), k * 1000 >= RPM_SHIFT ? C_EK_RED : 0xE73C);
   }
-  if (coldWarn()) txt(LG("MOTOR NOG KOUD", "ENGINE STILL COLD"), 160, 176, F_B9, C_CYAN, textdatum_t::baseline_center);
+  if (!(layer & 2)) {}
+  else if (coldWarn()) txt(LG("MOTOR NOG KOUD", "ENGINE STILL COLD"), 160, 176, F_B9, C_CYAN, textdatum_t::baseline_center);
   else aaBlit(gX1000, kCx, 170, 0x9CF3);
   int g = elmReady ? currentGear() : 0;
   char gs[2] = {g > 0 ? (char)('0' + g) : '-', 0};
-  seg7Draw(gs, kCx, 200, 24, C_FD_ICE, 0x0004, 0x0110);
-  ekNeedle(kCx, kCy, ekAng(rpm, RPM_MAX, kA0, kSw), 126, 0, 1.6f);
-  ekHub(kCx, kCy, 12);
+  DYN seg7Draw(gs, kCx, 200, 24, C_FD_ICE, 0x0004, 0x0110);
+  DYN ekNeedle(kCx, kCy, ekAng(rpm, RPM_MAX, kA0, kSw), 126, 0, 1.6f);
+  DYN ekHub(kCx, kCy, 12);
 
   bool cel, batt; warnLamps(cel, batt);
-  s2kCel(24, 112, cel);
-  s2kBatt(296, 114, batt);
+  DYN s2kCel(24, 112, cel);
+  DYN s2kBatt(296, 114, batt);
 }
 
 // ===========================================================================
@@ -3967,60 +4281,61 @@ void drawFd2() {
 void drawEj9() {
   const uint16_t kFace = 0x10A2, kInk = 0xE71C, kNeedle = 0xFB20;
   ekStyle(kFace, kInk, kNeedle, 0.7f, false);          // donkere klok: oude glasreflectie
-  cv.fillScreen(C_EK_BODY);
-  bool blink = shiftNow && (frameMs / 110) % 2 == 0;
+  STAT cv.fillScreen(C_EK_BODY);
+  bool blink = dashBlink();
   float rpm = valTime[0x0C] ? rpmShown : 0, spd = valTime[0x0D] ? spdShown : 0;
 
   // toerenteller links
   const float kTx = 80, kTy = 110, kTr = 74, kTf = kTr - 5;
-  ekDial(kTx, kTy, kTr, blink);
-  aaArcBand(kTx, kTy, kTf - 11, kTf - 3, ekAng(RPM_SHIFT, RPM_MAX, 225, 270), ekAng(RPM_MAX, RPM_MAX, 225, 270), C_EK_RED);
-  ekTicks(kTx, kTy, kTf - 3, RPM_MAX, 500, 2, 225, 270, 10, 5);
-  for (int k = 0; k <= (int)(RPM_MAX / 1000) && k < 10; k++) {
+  STAT ekDial(kTx, kTy, kTr, blink);
+  STAT aaArcBand(kTx, kTy, kTf - 11, kTf - 3, ekAng(RPM_SHIFT, RPM_MAX, 225, 270), ekAng(RPM_MAX, RPM_MAX, 225, 270), C_EK_RED);
+  STAT ekTicks(kTx, kTy, kTf - 3, RPM_MAX, 500, 2, 225, 270, 10, 5);
+  STAT for (int k = 0; k <= (int)(RPM_MAX / 1000) && k < 10; k++) {
     float a = ekAng(k * 1000.0f, RPM_MAX, 225, 270) * DEG_TO_RAD;
     float rn = numRadius(kTf - 13, 3, gTach[k].w, gTach[k].h, a);        // streepjes beginnen op kTf - 13
     aaBlit(gTach[k], kTx + rn * cosf(a), kTy - rn * sinf(a), k * 1000 >= RPM_SHIFT ? C_EK_RED : kInk);
   }
-  aaBlit(gX1000, kTx, kTy + 46, 0x9CF3);                 // onder de cijfers 0 en 8
-  ekNeedle(kTx, kTy, ekAng(rpm, RPM_MAX, 225, 270), kTf - 8, 12, 1.5f);
-  ekHub(kTx, kTy, 7);
-  ekGlassOver(kTx, kTy, kTf);
+  STAT aaBlit(gX1000, kTx, kTy + 46, 0x9CF3);                 // onder de cijfers 0 en 8
+  DYN ekNeedle(kTx, kTy, ekAng(rpm, RPM_MAX, 225, 270), kTf - 8, 12, 1.5f);
+  DYN ekHub(kTx, kTy, 7);
+  DYN ekGlassOver(kTx, kTy, kTf);
 
   // snelheidsmeter rechts (0-200)
   const float kSx = 240, kSy = 110, kSr = 74, kSf = kSr - 5;
-  ekDial(kSx, kSy, kSr, false);
-  ekTicks(kSx, kSy, kSf - 3, 200, 10, 2, 225, 270, 10, 5);
-  for (int i = 0; i < 6; i++) {
+  STAT ekDial(kSx, kSy, kSr, false);
+  STAT ekTicks(kSx, kSy, kSf - 3, 200, 10, 2, 225, 270, 10, 5);
+  STAT for (int i = 0; i < 6; i++) {
     float a = ekAng(i * 40, 200, 225, 270) * DEG_TO_RAD;
     aaBlit(gSpd[i], kSx + 47 * cosf(a), kSy - 47 * sinf(a), kInk);
   }
-  aaBlit(gKmh, kSx, kSy + 26, 0x9CF3);
+  STAT aaBlit(gKmh, kSx, kSy + 26, 0x9CF3);
   // LCD (zoals de kilometerteller) met de versnelling
-  cv.fillRoundRect(kSx - 20, YY(kSy + 36), 40, 22, 4, 0x18C3);
+  STAT cv.fillRoundRect(kSx - 20, YY(kSy + 36), 40, 22, 4, 0x18C3);
   int g = elmReady ? currentGear() : 0;
   char gs[2] = {g > 0 ? (char)('0' + g) : '-', 0};
-  seg7Draw(gs, kSx, kSy + 47, 15, C_S2K_ORG, 0x3100);
-  ekNeedle(kSx, kSy, ekAng(spd, 200, 225, 270), kSf - 8, 12, 1.5f);
-  ekHub(kSx, kSy, 7);
-  ekGlassOver(kSx, kSy, kSf);
+  DYN seg7Draw(gs, kSx, kSy + 47, 15, C_S2K_ORG, 0x3100);
+  DYN ekNeedle(kSx, kSy, ekAng(spd, 200, 225, 270), kSf - 8, 12, 1.5f);
+  DYN ekHub(kSx, kSy, 7);
+  DYN ekGlassOver(kSx, kSy, kSf);
 
   // temperatuurmeter onder in het midden
   const float kMx = 160, kMy = 200, kMr = 34, kMf = kMr - 4;
-  ekDial(kMx, kMy, kMr, false);
-  aaArcBand(kMx, kMy, kMf - 10, kMf - 3, ekAng(setHotTemp - 40, 80, 135, 90), 45, C_EK_RED);
-  ekTicks(kMx, kMy, kMf - 3, 80, 20, 2, 135, 90, 7, 4);
-  aaBlit(gC, kMx + (kMf - 13) * cosf(135 * DEG_TO_RAD), kMy - (kMf - 13) * sinf(135 * DEG_TO_RAD) + 5, kInk);
-  aaBlit(gH, kMx + (kMf - 13) * cosf(45 * DEG_TO_RAD), kMy - (kMf - 13) * sinf(45 * DEG_TO_RAD) + 5, C_EK_RED);
-  aaBlit(gTemp, kMx, kMy + 13, 0x9CF3);
+  STAT ekDial(kMx, kMy, kMr, false);
+  STAT aaArcBand(kMx, kMy, kMf - 10, kMf - 3, ekAng(setHotTemp - 40, 80, 135, 90), 45, C_EK_RED);
+  STAT ekTicks(kMx, kMy, kMf - 3, 80, 20, 2, 135, 90, 7, 4);
+  STAT aaBlit(gC, kMx + (kMf - 13) * cosf(135 * DEG_TO_RAD), kMy - (kMf - 13) * sinf(135 * DEG_TO_RAD) + 5, kInk);
+  STAT aaBlit(gH, kMx + (kMf - 13) * cosf(45 * DEG_TO_RAD), kMy - (kMf - 13) * sinf(45 * DEG_TO_RAD) + 5, C_EK_RED);
+  STAT aaBlit(gTemp, kMx, kMy + 13, 0x9CF3);
   float ct = valTime[0x05] ? tmpShown : 40;
-  ekNeedle(kMx, kMy, ekAng(ct - 40, 80, 135, 90), kMf - 6, 5, 1.1f);
-  ekHub(kMx, kMy, 4);
-  ekGlassOver(kMx, kMy, kMr - 5);
+  DYN ekNeedle(kMx, kMy, ekAng(ct - 40, 80, 135, 90), kMf - 6, 5, 1.1f);
+  DYN ekHub(kMx, kMy, 4);
+  DYN ekGlassOver(kMx, kMy, kMr - 5);
 
   bool cel, batt; warnLamps(cel, batt);
-  s2kCel(22, 224, cel);
-  s2kBatt(298, 226, batt);
-  if (!elmReady) txt(connStatus, 160, 14, F_9, C_S2K_ORG, textdatum_t::baseline_center);
+  DYN s2kCel(22, 224, cel);
+  DYN s2kBatt(298, 226, batt);
+  if (!(layer & 2)) {}
+  else if (!elmReady) txt(connStatus, 160, 14, F_9, C_S2K_ORG, textdatum_t::baseline_center);
   else if (coldWarn()) txt(LG("MOTOR NOG KOUD", "ENGINE STILL COLD"), 160, 14, F_B9, C_CYAN, textdatum_t::baseline_center);
 }
 
@@ -4031,43 +4346,43 @@ void drawEj9() {
 void nsxMini(float cx, float cy, const AAGlyph& label, float v, float vmin, float vmax, bool valid,
              float redLo, float redHi) {
   const float kR = 25, kRf = kR - 4, kA0 = 200, kSw = 220;
-  ekDial(cx, cy, kR, false);
-  if (redHi > redLo) aaArcBand(cx, cy, kRf - 6, kRf - 2, ekAng(redLo - vmin, vmax - vmin, kA0, kSw),
+  STAT ekDial(cx, cy, kR, false);
+  if ((layer & 1) && redHi > redLo) aaArcBand(cx, cy, kRf - 6, kRf - 2, ekAng(redLo - vmin, vmax - vmin, kA0, kSw),
                                ekAng(redHi - vmin, vmax - vmin, kA0, kSw), C_EK_RED);
-  ekTicks(cx, cy, kRf - 2, vmax - vmin, (vmax - vmin) / 4, 2, kA0, kSw, 6, 3);
-  aaBlit(label, cx, cy + 11, 0x9CF3);
-  if (valid) ekNeedle(cx, cy, ekAng(v - vmin, vmax - vmin, kA0, kSw), kRf - 3, 3, 1.0f);
-  ekHub(cx, cy, 3);
-  ekGlassOver(cx, cy, kR - 5);
+  STAT ekTicks(cx, cy, kRf - 2, vmax - vmin, (vmax - vmin) / 4, 2, kA0, kSw, 6, 3);
+  STAT aaBlit(label, cx, cy + 11, 0x9CF3);
+  if ((layer & 2) && valid) ekNeedle(cx, cy, ekAng(v - vmin, vmax - vmin, kA0, kSw), kRf - 3, 3, 1.0f);
+  DYN ekHub(cx, cy, 3);
+  DYN ekGlassOver(cx, cy, kR - 5);
 }
 void drawNsx() {
   ekStyle(0x0841, 0xEF7D, 0xFA60, 0.9f, false);       // donkere klok: oude glasreflectie
-  cv.fillScreen(C_EK_BODY);
-  bool blink = shiftNow && (frameMs / 110) % 2 == 0;
+  STAT cv.fillScreen(C_EK_BODY);
+  bool blink = dashBlink();
   float rpm = valTime[0x0C] ? rpmShown : 0;
   const float kCx = 124, kCy = 122, kR = 108, kRf = kR - 5;
 
-  ekDial(kCx, kCy, kR, blink);
-  aaArcBand(kCx, kCy, kRf - 14, kRf - 3, ekAng(RPM_SHIFT, RPM_MAX, 225, 270), ekAng(RPM_MAX, RPM_MAX, 225, 270), C_EK_RED);
-  ekTicks(kCx, kCy, kRf - 3, RPM_MAX, 250, 4, 225, 270, 13, 6);
-  for (int k = 0; k <= (int)(RPM_MAX / 1000) && k < 10; k++) {
+  STAT ekDial(kCx, kCy, kR, blink);
+  STAT aaArcBand(kCx, kCy, kRf - 14, kRf - 3, ekAng(RPM_SHIFT, RPM_MAX, 225, 270), ekAng(RPM_MAX, RPM_MAX, 225, 270), C_EK_RED);
+  STAT ekTicks(kCx, kCy, kRf - 3, RPM_MAX, 250, 4, 225, 270, 13, 6);
+  STAT for (int k = 0; k <= (int)(RPM_MAX / 1000) && k < 10; k++) {
     float a = ekAng(k * 1000.0f, RPM_MAX, 225, 270) * DEG_TO_RAD;
     aaBlit(gTach[k], kCx + 76 * cosf(a), kCy - 76 * sinf(a), k * 1000 >= RPM_SHIFT ? C_EK_RED : 0xEF7D);
   }
-  aaBlit(gX1000, kCx, kCy - 40, 0x9CF3);
+  STAT aaBlit(gX1000, kCx, kCy - 40, 0x9CF3);
   // digitale snelheid in de klok (amber LCD)
-  cv.fillRoundRect(kCx - 42, YY(kCy + 26), 84, 38, 6, 0x2104);
-  cv.fillRoundRect(kCx - 40, YY(kCy + 28), 80, 34, 5, 0x0841);
+  STAT cv.fillRoundRect(kCx - 42, YY(kCy + 26), 84, 38, 6, 0x2104);
+  STAT cv.fillRoundRect(kCx - 40, YY(kCy + 28), 80, 34, 5, 0x0841);
   char sb[5] = "   ";
   if (elmReady && valTime[0x0D]) snprintf(sb, sizeof(sb), "%3d", (int)vals[0x0D]);
-  seg7Draw(sb, kCx - 4, kCy + 45, 26, C_S2K_ORG, 0x2900);
+  DYN seg7Draw(sb, kCx - 4, kCy + 45, 26, C_S2K_ORG, 0x2900);
   int g = elmReady ? currentGear() : 0;
   char gs[2] = {g > 0 ? (char)('0' + g) : '-', 0};
-  seg7Draw(gs, kCx, kCy + 76, 13, C_S2K_ORG, 0x2900);
-  aaBlit(gKmh, kCx + 27, kCy + 76, 0x9CF3);                 // naast de versnelling, vrij van de 8
-  ekNeedle(kCx, kCy, ekAng(rpm, RPM_MAX, 225, 270), kRf - 10, 16, 1.7f);
-  ekHub(kCx, kCy, 9);
-  ekGlassOver(kCx, kCy, kRf);
+  DYN seg7Draw(gs, kCx, kCy + 76, 13, C_S2K_ORG, 0x2900);
+  STAT aaBlit(gKmh, kCx + 27, kCy + 76, 0x9CF3);                 // naast de versnelling, vrij van de 8
+  DYN ekNeedle(kCx, kCy, ekAng(rpm, RPM_MAX, 225, 270), kRf - 10, 16, 1.7f);
+  DYN ekHub(kCx, kCy, 9);
+  DYN ekGlassOver(kCx, kCy, kRf);
 
   // vier kleine meters rechts
   float ct = valTime[0x05] ? tmpShown : 40;
@@ -4080,9 +4395,10 @@ void drawNsx() {
   nsxMini(284, 202, gGas,   th, 0, 100,  valTime[0x11], 0, 0);
 
   bool cel, batt; warnLamps(cel, batt);
-  s2kCel(22, 224, cel);
-  s2kBatt(234, 228, batt);
-  if (!elmReady) txt(connStatus, 4, 12, F_9, C_S2K_ORG, textdatum_t::baseline_left);
+  DYN s2kCel(22, 224, cel);
+  DYN s2kBatt(234, 228, batt);
+  if (!(layer & 2)) {}
+  else if (!elmReady) txt(connStatus, 4, 12, F_9, C_S2K_ORG, textdatum_t::baseline_left);
   else if (coldWarn()) txt(LG("MOTOR NOG KOUD", "ENGINE STILL COLD"), 4, 12, F_B9, C_CYAN, textdatum_t::baseline_left);
 }
 
@@ -4138,7 +4454,7 @@ void drawHrv() {
   // Donkerblauw naar zwart, met een zachte lichte gloed in het midden achter de klok.
   // RGB565 heeft maar 32 blauwtinten; ordered dithering (4x4) maakt de overgang vloeiend.
   static const uint8_t BAYER[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-  for (int r = 0; r < BAND && Y0 + r < H; r++) {
+  STAT for (int r = 0; r < BAND && Y0 + r < H; r++) {
     int y = Y0 + r;
     float fy = (float)y / (H - 1);
     float bRow = 11.0f * (1 - fy) * (1 - fy) + 0.6f;          // blauw (0-31)
@@ -4156,19 +4472,20 @@ void drawHrv() {
       putPx(x, y, (uint16_t)((g << 5) | b));
     }
   }
-  bool blink = shiftNow && (frameMs / 110) % 2 == 0;
+  bool blink = dashBlink();
   float rpm = valTime[0x0C] ? rpmShown : 0;
   const float kCx = 160, kCy = 118, kA0 = 225, kSw = 270;
 
   // toerenring
-  aaArcBand(kCx, kCy, 106, 108, ekAng(RPM_SHIFT, RPM_MAX, kA0, kSw), kA0 - kSw, 0xC000);
-  hrvRing(kCx, kCy, 96, 104, kA0, kSw, rpm / RPM_MAX, blink);
-  for (int k = 0; k <= (int)(RPM_MAX / 1000) && k < 10; k++) {
+  STAT aaArcBand(kCx, kCy, 106, 108, ekAng(RPM_SHIFT, RPM_MAX, kA0, kSw), kA0 - kSw, 0xC000);
+  STAT for (int k = 0; k <= (int)(RPM_MAX / 1000) && k < 10; k++) {
     float a = ekAng(k * 1000.0f, RPM_MAX, kA0, kSw) * DEG_TO_RAD;
     bool red = k * 1000 >= RPM_SHIFT;
     aaDisc(kCx + 89 * cosf(a), kCy - 89 * sinf(a), 1.6f, red ? 0xC000 : 0x6B6D);
     aaBlit(gDig[k], kCx + 78 * cosf(a), kCy - 78 * sinf(a), red ? 0xE8E4 : 0x9CF3);
   }
+  if (!(layer & 2)) return;                                         // de rest is beweeglijk
+  hrvRing(kCx, kCy, 96, 104, kA0, kSw, rpm / RPM_MAX, blink);
   if (rpm > 50) {                                                   // gloeiend eindpunt
     float a = ekAng(rpm, RPM_MAX, kA0, kSw) * DEG_TO_RAD;
     float ex = kCx + 100 * cosf(a), ey = kCy - 100 * sinf(a);
@@ -4221,61 +4538,62 @@ void drawHrv() {
 // ===========================================================================
 void drawDc2() {
   ekStyle(C_EK_FACE, 0x18C3, C_EK_RED, 1.0f);
-  cv.fillScreen(C_EK_BODY);
-  bool blink = shiftNow && (frameMs / 110) % 2 == 0;
+  STAT cv.fillScreen(C_EK_BODY);
+  bool blink = dashBlink();
   float rpm = valTime[0x0C] ? rpmShown : 0, spd = valTime[0x0D] ? spdShown : 0;
   const uint16_t INK = 0x18C3;
 
   // snelheidsmeter links (onder de toerenteller)
   const float kSx = 58, kSy = 130, kSr = 56, kSf = kSr - 4;        // rechterrand x 114
-  ekDial(kSx, kSy, kSr, false);
-  ekTicks(kSx, kSy, kSf - 2, 240, 10, 2, 225, 270, 8, 4);
-  for (int i = 0; i < 7; i++) {
+  STAT ekDial(kSx, kSy, kSr, false);
+  STAT ekTicks(kSx, kSy, kSf - 2, 240, 10, 2, 225, 270, 8, 4);
+  STAT for (int i = 0; i < 7; i++) {
     float a = ekAng(i * 40, 240, 225, 270) * DEG_TO_RAD;
     aaBlit(gSpd[i], kSx + (kSf - 16) * cosf(a), kSy - (kSf - 16) * sinf(a), INK);
   }
-  aaBlit(gKmh, kSx, kSy + 22, 0x4208);
-  ekNeedle(kSx, kSy, ekAng(spd, 240, 225, 270), kSf - 7, 9, 1.3f);
-  ekHub(kSx, kSy, 6);
-  ekGlassOver(kSx, kSy, kSr - 5);
+  STAT aaBlit(gKmh, kSx, kSy + 22, 0x4208);
+  DYN ekNeedle(kSx, kSy, ekAng(spd, 240, 225, 270), kSf - 7, 9, 1.3f);
+  DYN ekHub(kSx, kSy, 6);
+  DYN ekGlassOver(kSx, kSy, kSr - 5);
 
   // toerenteller (groot, iets naar rechts)
   const float kTx = 204, kTy = 112, kTr = 80, kTf = kTr - 5;       // linkerrand x 124
-  ekDial(kTx, kTy, kTr, blink);
-  aaArcBand(kTx, kTy, kTf - 12, kTf - 3, ekAng(RPM_SHIFT, RPM_MAX, 225, 270), ekAng(RPM_MAX, RPM_MAX, 225, 270), C_EK_RED);
-  ekTicks(kTx, kTy, kTf - 3, RPM_MAX, 250, 4, 225, 270, 12, 5);
-  for (int k = 0; k <= (int)(RPM_MAX / 1000) && k < 10; k++) {
+  STAT ekDial(kTx, kTy, kTr, blink);
+  STAT aaArcBand(kTx, kTy, kTf - 12, kTf - 3, ekAng(RPM_SHIFT, RPM_MAX, 225, 270), ekAng(RPM_MAX, RPM_MAX, 225, 270), C_EK_RED);
+  STAT ekTicks(kTx, kTy, kTf - 3, RPM_MAX, 250, 4, 225, 270, 12, 5);
+  STAT for (int k = 0; k <= (int)(RPM_MAX / 1000) && k < 10; k++) {
     float a = ekAng(k * 1000.0f, RPM_MAX, 225, 270) * DEG_TO_RAD;
     float rn = numRadius(kTf - 15, 3, gTach[k].w, gTach[k].h, a);        // streepjes beginnen op kTf - 15
     aaBlit(gTach[k], kTx + rn * cosf(a), kTy - rn * sinf(a), k * 1000 >= RPM_SHIFT ? C_EK_RED : INK);
   }
-  aaBlit(gX1000, kTx, kTy - 28, 0x4208);
+  STAT aaBlit(gX1000, kTx, kTy - 28, 0x4208);
   // versnelling in een klein LCD-venster
-  cv.fillRoundRect(kTx - 19, YY(kTy + 24), 38, 28, 5, 0x9CD3);
-  cv.fillRoundRect(kTx - 18, YY(kTy + 25), 36, 26, 4, 0x18C3);
+  STAT cv.fillRoundRect(kTx - 19, YY(kTy + 24), 38, 28, 5, 0x9CD3);
+  STAT cv.fillRoundRect(kTx - 18, YY(kTy + 25), 36, 26, 4, 0x18C3);
   int g = elmReady ? currentGear() : 0;
   char gs[2] = {g > 0 ? (char)('0' + g) : '-', 0};
-  seg7Draw(gs, kTx, kTy + 38, 18, C_S2K_ORG, 0x3100);
-  ekNeedle(kTx, kTy, ekAng(rpm, RPM_MAX, 225, 270), kTf - 9, 15, 1.7f);
-  ekHub(kTx, kTy, 9);
-  ekGlassOver(kTx, kTy, kTf);
+  DYN seg7Draw(gs, kTx, kTy + 38, 18, C_S2K_ORG, 0x3100);
+  DYN ekNeedle(kTx, kTy, ekAng(rpm, RPM_MAX, 225, 270), kTf - 9, 15, 1.7f);
+  DYN ekHub(kTx, kTy, 9);
+  DYN ekGlassOver(kTx, kTy, kTf);
 
   // temperatuur rechtsonder
   const float kMx = 290, kMy = 206, kMr = 28, kMf = kMr - 4;
-  ekDial(kMx, kMy, kMr, false);
-  aaArcBand(kMx, kMy, kMf - 8, kMf - 2, ekAng(setHotTemp - 40, 80, 135, 90), 45, C_EK_RED);
-  ekTicks(kMx, kMy, kMf - 2, 80, 20, 2, 135, 90, 6, 3);
-  aaBlit(gC, kMx + (kMf - 11) * cosf(135 * DEG_TO_RAD), kMy - (kMf - 11) * sinf(135 * DEG_TO_RAD) + 5, INK);
-  aaBlit(gH, kMx + (kMf - 11) * cosf(45 * DEG_TO_RAD), kMy - (kMf - 11) * sinf(45 * DEG_TO_RAD) + 5, C_EK_RED);
+  STAT ekDial(kMx, kMy, kMr, false);
+  STAT aaArcBand(kMx, kMy, kMf - 8, kMf - 2, ekAng(setHotTemp - 40, 80, 135, 90), 45, C_EK_RED);
+  STAT ekTicks(kMx, kMy, kMf - 2, 80, 20, 2, 135, 90, 6, 3);
+  STAT aaBlit(gC, kMx + (kMf - 11) * cosf(135 * DEG_TO_RAD), kMy - (kMf - 11) * sinf(135 * DEG_TO_RAD) + 5, INK);
+  STAT aaBlit(gH, kMx + (kMf - 11) * cosf(45 * DEG_TO_RAD), kMy - (kMf - 11) * sinf(45 * DEG_TO_RAD) + 5, C_EK_RED);
   float ct = valTime[0x05] ? tmpShown : 40;
-  ekNeedle(kMx, kMy, ekAng(ct - 40, 80, 135, 90), kMf - 5, 4, 1.0f);
-  ekHub(kMx, kMy, 3);
-  ekGlassOver(kMx, kMy, kMr - 5);
+  DYN ekNeedle(kMx, kMy, ekAng(ct - 40, 80, 135, 90), kMf - 5, 4, 1.0f);
+  DYN ekHub(kMx, kMy, 3);
+  DYN ekGlassOver(kMx, kMy, kMr - 5);
 
   bool cel, batt; warnLamps(cel, batt);
-  s2kCel(22, 222, cel);
-  s2kBatt(110, 224, batt);
-  if (!elmReady) txt(connStatus, 4, 12, F_9, C_S2K_ORG, textdatum_t::baseline_left);
+  DYN s2kCel(22, 222, cel);
+  DYN s2kBatt(110, 224, batt);
+  if (!(layer & 2)) {}
+  else if (!elmReady) txt(connStatus, 4, 12, F_9, C_S2K_ORG, textdatum_t::baseline_left);
   else if (coldWarn()) txt(LG("MOTOR NOG KOUD", "ENGINE STILL COLD"), 4, 12, F_B9, C_CYAN, textdatum_t::baseline_left);
 }
 
@@ -4696,7 +5014,7 @@ void drawReady() {
   int n = 0, notReady = 0;
   auto item = [&](const char* name, bool done) {
     int x = n % 2 ? 164 : 8, y = 84 + (n / 2) * 22;
-    fitText(name, x, y, F_9, C_TEXT, textdatum_t::baseline_left, 146 - textW(done ? LG("klaar", "ready") : LG("nog niet", "not yet"), F_B9) - 5);
+    rowLabel(name, x, y, F_9, C_TEXT, 146 - textW(done ? LG("klaar", "ready") : LG("nog niet", "not yet"), F_B9) - 5);
     rightText(done ? LG("klaar", "ready") : LG("nog niet", "not yet"), x + 146, y, F_B9, done ? C_GREEN : C_ORANGE);
     n++; if (!done) notReady++;
   };
@@ -4728,7 +5046,7 @@ void drawFreeze() {
     int x = i % 2 ? 164 : 8, y = 96 + (i / 2) * 26;
     int uw = unitW(p->unit, F_9);
     String v = frzHave[i] ? String(frzVal[i], (unsigned int)p->dec) : String("--");
-    fitText(tr(p->name), x, y, F_9, C_GREY, textdatum_t::baseline_left, 146 - uw - (uw ? 3 : 0) - textW(v, F_B9) - 5);
+    rowLabel(tr(p->name), x, y, F_9, C_GREY, 146 - uw - (uw ? 3 : 0) - textW(v, F_B9) - 5);
     rightText(v, x + 146 - uw - (uw ? 3 : 0), y, F_B9, C_TEXT);
     if (uw) drawUnit(p->unit, x + 146 - uw, y, F_9, C_GREY);
   }
@@ -4776,7 +5094,8 @@ void drawToast() {
 
 void drawInfo() {
   drawHeader("Info");
-  drawRow(60,  LG("Licht / helder.", "Light / bright."), String(ldrRaw) + " / " + String(blNow * 100 / 255) + "%", "", C_TEXT);
+  if (BOARD_S3) drawRow(60, LG("Helderheid", "Brightness"), String(blNow * 100 / 255) + "%", "", C_TEXT);
+  else drawRow(60,  LG("Licht / helder.", "Light / bright."), String(ldrRaw) + " / " + String(blNow * 100 / 255) + "%", "", C_TEXT);
   drawRow(91,  LG("Beeld / OBD", "Frame / OBD"), String(frameTook) + " ms / " + String(obdRate, 1) + "/s", "", C_TEXT);
   int g = currentGear();
   drawRow(122, "km/h per 1000", gearRatio > 0 ? String(gearRatio, 1) : String("--"), "", C_TEXT);
@@ -4784,7 +5103,7 @@ void drawInfo() {
   drawRow(184, LG("SD-kaart", "SD card"), String(sdInfo), "", sdOk ? C_GREEN : C_ORANGE);
   String ln = logName.length() ? logName.substring(logName.lastIndexOf('/') + 1) : String("-");
   drawRow(215, LG("Logboek", "Log"), logOn ? String(ln + " (" + String(logLines) + ")") : String(LG("uit", "off")), "", logOn ? C_GREEN : C_GREY);
-  aaTextD(&AF_S, LG("lang drukken = aanraken kalibreren", "long press = calibrate touch"), W / 2, 237, C_HINT, textdatum_t::baseline_center);
+  if (!BOARD_S3) aaTextD(&AF_S, LG("lang drukken = aanraken kalibreren", "long press = calibrate touch"), W / 2, 237, C_HINT, textdatum_t::baseline_center);
 }
 
 // ---- opstartscherm: donker, de naam in het midden, daaronder een dunne laadlijn
@@ -4930,11 +5249,34 @@ static inline void pushBand(LGFX_Sprite& sp, int b, bool force) {
   sp.pushSprite(0, b * BAND);
 }
 
+// Vaste laag (Hosyond): de wijzerplaten zelf veranderen niet. Die worden 1 keer getekend en in het PSRAM bewaard;
+// per beeld worden ze gekopieerd en komen alleen wijzers, cijfers en lampjes er opnieuw overheen.
+#if BOARD_S3
+static uint16_t* layBuf[2] = {nullptr, nullptr};         // [1] = met oplichtende schakelrand
+static uint32_t  layKey[2][H / BAND];
+static bool drawLayered(int band) {
+  const int sl = rfKey & 1;
+  if (!rfKey || !layBuf[sl]) return false;
+  uint16_t* p = layBuf[sl] + band * W * BAND;
+  if (layKey[sl][band] == rfKey) memcpy(curBuf, p, W * BAND * 2);
+  else {
+    layer = 1; rfFn();
+    memcpy(p, curBuf, W * BAND * 2);
+    layKey[sl][band] = rfKey;
+  }
+  layer = 2; rfFn();
+  layer = 3;
+  return true;
+}
+#endif
+
 static void drawBand(int band) {
   curY0 = band * BAND;
   curBuf = (uint16_t*)cv.getBuffer();
-  if (!rfOwnBg) drawBackground();
-  rfFn();
+#if BOARD_S3
+  if (!drawLayered(band))
+#endif
+  { if (!rfOwnBg) drawBackground(); rfFn(); }
   if (rfOverlay) drawShiftOverlay();
   if (rfToast) drawToast();
   if (rfNav) drawNavHint();
@@ -4974,7 +5316,9 @@ void renderFrame(void (*fn)(), bool overlay) {
 
 // RGB-led met PWM (actief laag: 0 = vol aan). Rood en groen samen = geel.
 void ledBegin() {
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
+#if BOARD_S3
+  // WS2812: niets in te stellen
+#elif ESP_ARDUINO_VERSION_MAJOR >= 3
   ledcAttach(PIN_LED_R, 5000, 8);
   ledcAttach(PIN_LED_G, 5000, 8);
   ledcAttach(PIN_LED_B, 5000, 8);
@@ -4986,7 +5330,11 @@ void ledBegin() {
 }
 void ledRGB(int r, int g, int b) {
   r = constrain(r, 0, 255); g = constrain(g, 0, 255); b = constrain(b, 0, 255);
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
+#if BOARD_S3
+  static int last = -1;                                // alleen bij verandering sturen; op halve kracht, hij is erg fel
+  int v = (r / 2) << 16 | (g / 2) << 8 | (b / 2);
+  if (v != last) { last = v; rgbLedWrite(PIN_LED_RGB, r / 2, g / 2, b / 2); }
+#elif ESP_ARDUINO_VERSION_MAJOR >= 3
   ledcWrite(PIN_LED_R, 255 - r);
   ledcWrite(PIN_LED_G, 255 - g);
   ledcWrite(PIN_LED_B, 255 - b);
@@ -5101,16 +5449,29 @@ void render() {
     if (calStep > 0) { curDraw = drawCal; rfOwnBg = false; }
     bool blink = shiftNow && (millis() / 110) % 2 == 0;
     frameMs = millis();
+    rfKey = 0;
+    if (pg.type == P_DASH && calStep == 0 && dashStyle >= 2 && dashStyle <= 7) {      // EK9, FD2, EJ9, NSX, HR-V, DC2
+      uint32_t k = dashStyle + 1;
+      for (int v : {(int)setRedZone, (int)(setHotTemp * 10), (int)setLang}) k = k * 16777619u ^ (uint32_t)v;
+      rfKey = (k << 2) | 2 | (shiftNow && (frameMs / 110) % 2 == 0 ? 1 : 0);
+    }
     sweepTick();
     peakTick();
     needleTick();
     rfToast = frameMs < toastUntil;
     rfNav = navAlpha() > 0.02f && calStep == 0;
+    static uint32_t rowKey = 0xFFFFFFFF;
+    uint32_t rk = pageIdx | setGroup << 8 | (elmReady ? 1u << 16 : 0) | (uint32_t)pages.size() << 17;
+    if (rk != rowKey) {                                  // nieuwe pagina: eerst meten hoe groot de namen kunnen
+      rowKey = rk; rowLvl = rowNeed = 0;
+      if (pg.type != P_DASH) { curY0 = 0; curBuf = (uint16_t*)cv.getBuffer(); curDraw(); }
+    }
+    rowLvl = rowNeed;
     uint32_t t0 = millis();
     // "SHIFT!" alleen op het klassieke dashboard (de andere flitsen zelf), niet in de menu's
     renderFrame(curDraw, blink && pg.type == P_DASH && dashStyle == 0 && calStep == 0);
     frameTook = millis() - t0;
-    rfOwnBg = false;
+    rfOwnBg = false; rfKey = 0;
     if (quietBoot) ledRGB(0, 0, 0); else updateLed(blink);
   }
   UNLOCK();
@@ -5123,6 +5484,16 @@ static bool evTap = false, evLong = false;
 static int  evX = 0, evY = 0;
 
 // ---- XPT2046 via software-SPI: zelfde metingen als de XPT2046_Touchscreen-bibliotheek
+#if BOARD_S3
+// FT6336 (capacitief): geeft meteen schermcoordinaten in de huidige stand, kalibreren is niet nodig
+void tsBegin() {}
+bool tsRead(int16_t& x, int16_t& y, int16_t& z) {
+  int32_t tx, ty;
+  if (!lcd.getTouch(&tx, &ty)) return false;
+  x = tx; y = ty; z = 4095;
+  return true;
+}
+#else
 uint32_t tsXfer(uint32_t out, int bits) {
   uint32_t in = 0;
   for (int i = bits - 1; i >= 0; i--) {
@@ -5171,6 +5542,7 @@ bool tsRead(int16_t& x, int16_t& y, int16_t& z) {
   y = besttwoavg(d[1], d[3], d[5]);
   return true;
 }
+#endif
 
 void pollTouch() {
   static bool down = false, longDone = false;
@@ -5183,7 +5555,8 @@ void pollTouch() {
     if (rz >= TOUCH_MIN_Z) {
       now = true;
       int x, y;
-      if (calValid) {                                   // eigen kalibratie van dit bordje
+      if (BOARD_S3) { x = rx; y = ry; }
+      else if (calValid) {                              // eigen kalibratie van dit bordje
         int ax = calSwap ? ry : rx, ay = calSwap ? rx : ry;
         x = (int)(cAx * ax + cBx); y = (int)(cAy * ay + cBy);
         if (screenRot != calRot) { x = W - x; y = H - y; }
@@ -5228,7 +5601,7 @@ void pollTouch() {
     if (!longDone && millis() - t0 > 700) { longDone = true; evLong = true; evX = tx; evY = ty; }
   } else if (down && !now && millis() - lastSeen > 60) {        // pas loslaten na 60 ms zonder contact
     down = false;
-    if (!longDone && lastSeen - t0 >= 20) { evTap = true; evX = tx; evY = ty; }
+    if (!longDone && lastSeen - t0 >= (BOARD_S3 ? 0 : 20)) { evTap = true; evX = tx; evY = ty; }
   }
 }
 
@@ -5242,8 +5615,8 @@ void handleEvents() {
   if (evTap) {
     evTap = false;
     if (dtcConfirm) { dtcConfirm = false; lastDraw = 0; return; }
-    if (t == P_CONN && evY >= BTN_Y1 - 4) {                     // knoppen
-      int row = evY >= BTN_Y2 - 2 ? 1 : 0;
+    if (t == P_CONN && evY >= (BOARD_S3 ? BTN_Y2 : BTN_Y1) - 4) {                     // knoppen
+      int row = (BOARD_S3 || evY >= BTN_Y2 - 2) ? 1 : 0;
       int col = evX < 106 ? 0 : (evX < 211 ? 1 : 2);
       if (row == 0 && col == 0) {                                // volgende PIN
         int n = sizeof(PIN_CHOICES) / sizeof(PIN_CHOICES[0]), cur = -1;
@@ -5261,7 +5634,7 @@ void handleEvents() {
       } else if (col == 0) {
         scanReq = true;                                          // scannen
       } else if (col == 1) {                                     // Auto / Klassiek / BLE
-        prefs.putUChar("btmode", cfgMode ? 0 : 1);
+        prefs.putUChar("btmode", BOARD_S3 ? (cfgMode + 1) % 3 : (cfgMode ? 0 : 1));
         saveAndRestart();
       } else {                                                   // 180 graden draaien
         screenRot = (screenRot == 1) ? 3 : 1;
@@ -5302,12 +5675,15 @@ void handleEvents() {
       int n = pages.size();
       int idx[6]; int cnt = groupItems(idx);
       int rowsEnd = SET_Y0 + cnt * SET_RH;
-      if (evY < 30) {                                            // kopbalk: links = vorige, rechts = volgende pagina
+      // bladeren: de kopbalk, de zwevende pijlen (die steken over de eerste regel heen) en elke lege plek op de pagina
+      bool onArrow = navAlpha() > 0.02f && evY < 46 && (evX < 68 || evX > W - 68);
+      bool onRow = evY >= SET_Y0 && evY < rowsEnd && (evX >= 220 || setGroup == 3);   // knoppen; bij Versnellingen de hele regel
+      if (evY < SET_Y0 || onArrow || (!onRow && evY < SET_BY - 10)) {
         pageIdx = evX < W / 2 ? (pageIdx + n - 1) % n : (pageIdx + 1) % n; rr = 0;
         navShow(evX < W / 2 ? -1 : 1);
       } else if (evY >= SET_BY - 10) {
-        setGroup = (setGroup + 1) % SET_NGROUPS;                // onderbalk: volgende groep
-      } else if (evY < rowsEnd - 4) {
+        setGroup = nextGroup(setGroup);                         // onderbalk: volgende groep
+      } else {
         int row = (evY - SET_Y0) / SET_RH;
         if (row >= 0 && row < cnt) {
           Setting& st = SETTINGS[idx[row]];
@@ -5358,7 +5734,7 @@ void handleEvents() {
     } else if (t == P_FREEZE) {
       frzState = 0; frzNeedRead = true;                          // opnieuw lezen
     } else if (t == P_INFO) {
-      calStep = 1;                                               // aanraken kalibreren
+      if (!BOARD_S3) calStep = 1;                                // aanraken kalibreren
     } else if (t == P_FUEL) {
       if (evY >= FUEL_BY - 4 && (evX < 58 || evX > 262)) {       // lang op - of + = 1 liter
         float cur = fuelEntry > 0 ? fuelEntry : roundf((float)tankFuelL * 10) / 10;
@@ -5468,13 +5844,22 @@ void gaugeSweep() {
 
 void setup() {
   Serial.begin(115200);
+#if BOARD_S3
+  Serial.setTxTimeoutMs(0);                           // zonder computer aan de USB nooit op het logboek wachten
+  heap_caps_malloc_extmem_enable(65536);              // tekendata in het snelle interne geheugen houden
+#endif
   delay(200);
   Serial.printf(LG("\n=== Honda OBD CYD === vrij geheugen bij start: %u\n", "\n=== HondaOBD Dash === free heap at boot: %u\n"), (unsigned)ESP.getFreeHeap());
   mtx = xSemaphoreCreateRecursiveMutex();
   logMtx = xSemaphoreCreateMutex();
   gpio_deep_sleep_hold_dis();                         // pinnen weer vrijgeven na het slapen
   gpio_hold_dis((gpio_num_t)PIN_TFT_BL);
+#if BOARD_S3
+  gpio_hold_dis((gpio_num_t)PIN_AMP_EN); gpio_hold_dis((gpio_num_t)PIN_T_RST);
+  rtc_gpio_deinit((gpio_num_t)PIN_T_IRQ);
+#else
   gpio_hold_dis((gpio_num_t)PIN_LED_R); gpio_hold_dis((gpio_num_t)PIN_LED_G); gpio_hold_dis((gpio_num_t)PIN_LED_B);
+#endif
   quietBoot = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;
   if (quietBoot) Serial.println(LG("Wakker door de wekker: stil kijken of de motor draait", "Woken by timer: silently checking the engine"));
   ledBegin();
@@ -5499,9 +5884,17 @@ void setup() {
   ekGlyphInit();                                      // zachte cijfers voor de EK9-klokken
   Serial.printf(LG("Vrij geheugen na scherm: %u (grootste blok %u)\n", "Free heap after display: %u (largest block %u)\n"), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
   buildGradient();
+#if BOARD_S3
+  for (auto& p : layBuf) p = (uint16_t*)heap_caps_malloc(W * H * 2, MALLOC_CAP_SPIRAM);   // geen PSRAM: dan gewoon alles tekenen
+#endif
 
+#if BOARD_S3
+  Serial.printf(LG("Speaker: %s\n", "Speaker: %s\n"), beepBegin(TOUCH_I2C) ? "ok" : LG("FOUT (codec antwoordt niet)", "ERROR (codec does not answer)"));
+#endif
   tsBegin();
+#if !BOARD_S3
   analogSetPinAttenuation(PIN_LDR, ADC_0db);          // lichtsensor gevoeliger maken
+#endif
   accBest = prefs.getFloat("best100", 0);
   acc2Best = prefs.getFloat("best80", 0);
   acc3Best = prefs.getFloat("best200", 0);
@@ -5515,7 +5908,7 @@ void setup() {
   calLoad();
 
   dimPrime();                                         // lichtsensor meten voor het infaden
-  bootMsg = LG("Bluetooth starten...", "Starting Bluetooth...");
+  bootMsg = BOARD_S3 ? LG("Starten...", "Starting...") : LG("Bluetooth starten...", "Starting Bluetooth...");
   bootProg = 0.05f;
   renderFrame(drawSplash, false);                     // beeld klaarzetten, verlichting nog uit
 
@@ -5530,7 +5923,7 @@ void setup() {
   if (!quietBoot) for (int b = 0; b <= blTarget; b += 5) { lcd.setBrightness(b); delay(12); }
   blNow = quietBoot ? 0 : blTarget;
   lcd.setBrightness(blNow);
-  bootStep(0.35f, LG("Bluetooth klaar", "Bluetooth ready"));
+  if (!BOARD_S3) bootStep(0.35f, LG("Bluetooth klaar", "Bluetooth ready"));
   bootStep(0.45f, LG("SD-kaart controleren...", "Checking SD card..."));
 #if USE_SD
   Serial.println(LG("SD-kaart starten...", "Starting SD card...")); Serial.flush();
@@ -5556,7 +5949,7 @@ void setup() {
   delay(400);
 
   if (svcBootWarning()) { toastText = svcToast; toastUntil = millis() + 5000; }   // onderhoud bijna nodig
-  { int16_t rx, ry, rz;                                // scherm ingedrukt tijdens opstarten = kalibreren
+  if (!BOARD_S3) { int16_t rx, ry, rz;                 // scherm ingedrukt tijdens opstarten = kalibreren
     if (tsRead(rx, ry, rz) && rz >= TOUCH_MIN_Z) {
       uint32_t w0 = millis();                          // eerst loslaten, dan pas het eerste kruisje
       while (millis() - w0 < 10000 && tsRead(rx, ry, rz) && rz >= TOUCH_MIN_Z) delay(20);
@@ -5604,16 +5997,25 @@ void goSleep(bool fade) {
   lcd.setBrightness(0);
   lcd.sleep();                                         // scherm zelf ook in slaapstand
   ledRGB(0, 0, 0);
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
+#if !BOARD_S3 && ESP_ARDUINO_VERSION_MAJOR >= 3
   ledcDetach(PIN_LED_R); ledcDetach(PIN_LED_G); ledcDetach(PIN_LED_B);
 #endif
   // pinnen vasthouden tijdens het slapen: verlichting uit, ledje uit (actief laag)
   pinMode(PIN_TFT_BL, OUTPUT); digitalWrite(PIN_TFT_BL, LOW);
+#if BOARD_S3
+  pinMode(PIN_AMP_EN, OUTPUT); digitalWrite(PIN_AMP_EN, HIGH);   // versterker uit
+  pinMode(PIN_T_RST, OUTPUT); digitalWrite(PIN_T_RST, HIGH);     // touch niet in reset: die moet kunnen wekken
+  gpio_hold_en((gpio_num_t)PIN_AMP_EN); gpio_hold_en((gpio_num_t)PIN_T_RST);
+#else
   for (int pin : {PIN_LED_R, PIN_LED_G, PIN_LED_B}) { pinMode(pin, OUTPUT); digitalWrite(pin, HIGH); }
-  gpio_hold_en((gpio_num_t)PIN_TFT_BL);
   gpio_hold_en((gpio_num_t)PIN_LED_R); gpio_hold_en((gpio_num_t)PIN_LED_G); gpio_hold_en((gpio_num_t)PIN_LED_B);
+#endif
+  gpio_hold_en((gpio_num_t)PIN_TFT_BL);
   gpio_deep_sleep_hold_en();
   if (setWakeSec >= 1) esp_sleep_enable_timer_wakeup((uint64_t)setWakeSec * 1000000ULL);
+#if BOARD_S3
+  rtc_gpio_pullup_en((gpio_num_t)PIN_T_IRQ); rtc_gpio_pulldown_dis((gpio_num_t)PIN_T_IRQ);
+#endif
   esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_T_IRQ, 0);   // aanraken (touch-IRQ wordt laag)
   Serial.flush();
   delay(50);
@@ -5688,7 +6090,7 @@ void uiTick() {
   if (millis() - rateT >= 2000) {                      // OBD-metingen per seconde
     obdRate = (obdReads - rateN) * 1000.0f / (millis() - rateT);
     rateN = obdReads; rateT = millis();
-    Serial.printf(LG("[snelheid] beeld %u ms, OBD %.1f metingen/s\n", "[speed] frame %u ms, OBD %.1f readings/s\n"), (unsigned)frameTook, obdRate);
+    Serial.printf(LG("[snelheid] beeld %u ms, OBD %.1f metingen/s, vrij %u\n", "[speed] frame %u ms, OBD %.1f readings/s, free %u\n"), (unsigned)frameTook, obdRate, (unsigned)ESP.getFreeHeap());
   }
   pollTouch();
   quietTick();

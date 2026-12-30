@@ -34,7 +34,7 @@ inline unsigned long millis() { return g_ms; }
 inline unsigned long micros() { return g_ms * 1000UL; }
 extern std::function<void()> g_onDelay;
 inline void delay(unsigned long ms) { g_ms += ms; if (g_onDelay) g_onDelay(); }
-inline void pinMode(int, int) {}
+inline void pinMode(int, int) {} inline void rgbLedWrite(int, int, int, int) {}
 inline int digitalRead(int p) { return g_pin[p]; }
 inline void digitalWrite(int p, int v) { g_pin[p] = v; }
 inline void tone(int, unsigned f) { g_tone = f; }
@@ -93,7 +93,7 @@ typedef bool boolean; typedef uint8_t byte;
 extern int g_ldr;
 inline int analogRead(int) { return g_ldr; } inline void analogSetPinAttenuation(int, int) {} inline void delayMicroseconds(int) {} inline void ledcDetach(int) {}
 extern std::string g_log;
-struct SerialStub { void begin(int) {} void flush() {} template <typename... A> void printf(const char* f, A... a) { char b[400]; snprintf(b, 400, f, a...); g_log += b; } void println(const char* s) { g_log += s; g_log += "\n"; } void println(const String& s) { println(s.c_str()); } };
+struct SerialStub { void begin(int) {} void flush() {} void setTxTimeoutMs(int) {} template <typename... A> void printf(const char* f, A... a) { char b[400]; snprintf(b, 400, f, a...); g_log += b; } void println(const char* s) { g_log += s; g_log += "\n"; } void println(const String& s) { println(s.c_str()); } };
 extern SerialStub Serial;
 struct EspClass { unsigned getFreeHeap() { return 60000; } unsigned getMaxAllocHeap() { return 60000; } void restart() { g_restart = true; throw RestartException(); } };
 extern EspClass ESP;
@@ -109,4 +109,4 @@ typedef void* SemaphoreHandle_t;
 inline void vTaskDelay(unsigned n) { delay(n); } inline void vTaskDelete(void*) {} inline void vTaskPrioritySet(void*, int) {}
 inline SemaphoreHandle_t xSemaphoreCreateRecursiveMutex() { return (void*)1; } inline SemaphoreHandle_t xSemaphoreCreateMutex() { return (void*)1; } inline SemaphoreHandle_t xSemaphoreCreateBinary() { return (void*)1; }
 inline int xSemaphoreTake(SemaphoreHandle_t, unsigned) { return 1; } inline int xSemaphoreGive(SemaphoreHandle_t) { return 1; } inline int xSemaphoreTakeRecursive(SemaphoreHandle_t, unsigned) { return 1; } inline int xSemaphoreGiveRecursive(SemaphoreHandle_t) { return 1; }
-extern std::function<void()> g_replay; inline int xTaskCreatePinnedToCore(void (*f)(void*), const char* n, int, void* p, int, void*, int) { if (!strcmp(n, "replay")) f(p); return 1; }
+extern std::function<void()> g_replay; inline int xTaskCreatePinnedToCore(void (*f)(void*), const char* n, int, void* p, int, void* h, int) { if (h) *(void**)h = (void*)1; if (!strcmp(n, "replay")) f(p); return 1; }
