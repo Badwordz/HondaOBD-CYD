@@ -30,7 +30,7 @@ int main(){
   go(3000); int b0=g_beeps; go(5600); CHECK(g_beeps==b0+1); go(5450); go(5600); go(5900); CHECK(g_beeps==b0+1); go(4000); go(5600); CHECK(g_beeps==b0+2);
   setBeep=0; go(4000); go(5600); CHECK(g_beeps==b0+2); setBeep=1; go(3000);
   { uint32_t t0=g_ms; g_beepRun=true; beepArmT=0; beepReq=true; g_pcm.clear(); try{ beepTask(nullptr);}catch(BeepStop&){} (void)t0; int q=0; while(q<(int)g_pcm.size()&&!g_pcm[q]) q++; CHECK(q/2>=24*AMP_WARM_MS); } int mx=0; for(auto v:g_pcm) mx=std::max(mx,abs((int)v)); printf("piep %zu frames, piek %d\n",g_pcm.size()/2,mx); CHECK(mx>15000&&mx<32767); CHECK(g_pin[PIN_AMP_EN]==HIGH); CHECK(g_pcm.back()==0);
-  int ps=pg(P_SET); pageIdx=ps; for(int g=0;g<SET_NGROUPS;g++){ setGroup=g; navT=0; char n[20]; snprintf(n,20,"set%d",g); shot(n);} 
+  int ps=pg(P_SET); pageIdx=ps; setGroup=-1; navT=0; shot("set_menu"); for(int g=0;g<SET_NGROUPS;g++){ setGroup=g; navT=0; char n[20]; snprintf(n,20,"set%d",g); shot(n);} 
   setGroup=9; int b1=beeps(); tap(290,80); CHECK(setBeepVol==10); CHECK(beeps()==b1+1);
   pageIdx=pg(P_INFO); shot("info"); evLong=true; evX=evY=100; handleEvents(); CHECK(calStep==0);
   // layers: same picture with and without the cached static layer (also with the flashing shift rim)

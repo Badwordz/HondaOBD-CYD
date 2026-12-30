@@ -4,7 +4,7 @@
 
 An OBD-II dashboard for the **2.8" Cheap Yellow Display (ESP32-2432S028)** and the **Hosyond 2.8" ESP32-S3 display** (LCDWIKI ES3C28P). It connects straight to an ELM327 adapter, no phone needed, and shows live engine data in ten Honda-inspired gauge styles.
 
-Built for a 1999 Honda Civic EJ9 (ISO 9141-2 / K-line). It uses standard OBD-II requests, so other cars should work too, but only the EJ9 has been tested. Shift points, tyre sizes, gear ratios and engine size are adjustable on the screen.
+Built for a 1999 Honda Civic EJ9 (ISO 9141-2 / K-line). It uses standard OBD-II requests, so other cars should work too, but only the EJ9 has been tested. Shift points, tyre sizes, gear ratios and engine size are adjustable on the screen, under **Settings**.
 
 **[Open the web installer](https://badwordz.github.io/HondaOBD-CYD/)** and flash it from Chrome or Edge.
 
@@ -97,7 +97,7 @@ Turn FakeOBD off before you use the dash in your car, so that it connects to you
 |---|---|
 | Any page | tap left or right half: previous / next page. Long press: back to the dashboard (some pages use it for reset or clear, shown at the bottom) |
 | Dashboard | long press: next style |
-| Settings | tap the header: change page. Bottom button: next group. Hold - or +: 10 steps. Hold the bottom button twice: defaults |
+| Settings | tap a group in the menu to open it. At the bottom: back to the menu, or on to the next group. Hold - or +: 10 steps. Hold a bottom button twice: everything back to defaults. Tap the header: change page |
 | Settings > Language | English or Dutch, restarts the dash |
 | Settings > Sound | Hosyond: shift beep on/off, volume and pitch (plays the beep when you change it) |
 | Info | CYD: long press to calibrate touch |
@@ -105,7 +105,15 @@ Turn FakeOBD off before you use the dash in your car, so that it connects to you
 
 ## Set it up for your car
 
-In **Settings**: shift points and redline, engine displacement, tyre size (yours and stock), and gears. For the gears, drive at a steady speed in a gear, open the group and tap that gear's name to store the measured value.
+Open **Settings** and tap:
+
+| Group | What to set |
+|---|---|
+| **Shift points** | rpm for the shift light and beep, per gear |
+| **Warnings** | start of the redline, temperature and battery limits |
+| **Engine & fuel** | engine size, fuel price and tank size |
+| **Tyres** | your tyre size and the stock size; the header shows how much the speed is corrected |
+| **Gear ratios** | km/h per 1000 rpm for each gear. Drive at a steady speed in a gear, then tap the name of that gear to store the measured value |
 
 ## Build it yourself
 

@@ -35,7 +35,12 @@ int main(){
   CHECK(dtcCount==2); printf("dtc %s %s\n",dtcs[0].c_str(),dtcs[1].c_str());
   // instellingen: onderbalk overal = groep, kop = pagina
   int ps=pg(P_SET); pageIdx=ps; setGroup=0;
-  tap(20,222); CHECK(pageIdx==ps&&setGroup==1); tap(300,222); CHECK(pageIdx==ps&&setGroup==2); tap(160,222); CHECK(setGroup==3);
+tap(300,222); CHECK(pageIdx==ps&&setGroup==1); tap(160,222); CHECK(setGroup==2); tap(20,222); CHECK(pageIdx==ps&&setGroup==-1);
+  // menu: every group can be opened with one tap, and arriving at the page always shows the menu
+  { std::set<int> seen; navT=0; shot("set_menu"); for(int y=45;y<240;y+=34) for(int x : {80,240}){ setGroup=-1; navT=0; pageIdx=ps; int g=menuGroup(x,y); tap(x,y); if(g>=0){ CHECK(pageIdx==ps&&setGroup==g); seen.insert(g);} } CHECK((int)seen.size()==SET_NGROUPS); }
+  setGroup=3; pageIdx=0; g_ms+=2000; tap(30,100); CHECK(pageIdx==ps&&setGroup==-1);
+  for(int g : {0,3,4,7}){ int idx[6]; setGroup=g; int c=groupItems(idx); CHECK(c>=4); }   // shift points, gears, engine size, tyres
+  pageIdx=ps; setGroup=0;
   tap(300,10); CHECK(pageIdx!=ps); render(); pageIdx=ps; tap(20,10); CHECK(pageIdx==ps-1);
   // from the dashboard back to Settings and on: the floating arrows overlap the first row (language!)
   { float w=setLang; for(int y : {8,25,33,38,42}) for(int side=0;side<2;side++){ pageIdx=0; navT=0; dashStyle=1; tap(30,100); CHECK(pageIdx==ps); setGroup=SET_NGROUPS-1; g_ms+=300; tap(side?290:30,y); CHECK(pageIdx==(side?0:ps-1)); CHECK(setLang==w&&!restartReq); } 

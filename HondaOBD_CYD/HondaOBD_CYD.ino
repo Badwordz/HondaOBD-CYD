@@ -22,7 +22,7 @@
  *  Controls (touch)
  *    tap right / left half = next / previous page     long press = back to the dashboard
  *    on the dashboard      : long press = next dashboard style
- *    Settings              : tap the header to change page, bottom button = next group,
+ *    Settings              : tap a group in the menu; at the bottom: back to the menu / next group,
  *                            hold - or + = 10 steps, hold the bottom button twice = defaults
  *    Info                  : long press = calibrate touch (or hold the screen while booting)
  *    Connection            : PIN, SSP, unpair, scan, classic/BLE, rotate display
@@ -89,7 +89,7 @@
 
 // ---------------------------------------------------------------- CHX
 #define DEF_PIN        "6789"
-#define FW_VERSION     "1.1.0"
+#define FW_VERSION     "1.1.1"
 // Vast adres van je dongle (mag leeg blijven): hij wordt op naam gezocht en daarna onthouden.
 const uint8_t DEF_MAC[6] = {0, 0, 0, 0, 0, 0};
 #define DEF_SSP        false
@@ -469,10 +469,12 @@ static const char* const DICT[][2] = {
   {"Klassiek", "Classic"},
   {"Brandstof", "Fuel"},
   {"Onderhoud", "Maintenance"},
-  {"Schakellamp", "Shift light"},
+  {"Schakelpunten", "Shift points"},
+  {"Motor en tank", "Engine & fuel"},
+  {"Tankgrootte", "Tank size"},
   {"Waarschuwing", "Warnings"},
   {"Scherm", "Display"},
-  {"Versnellingen", "Gears"},
+  {"Versnellingen", "Gear ratios"},
   {"Banden", "Tyres"},
   {"Slapen", "Sleep"},
   {"1e versnelling", "1st gear"},
@@ -493,7 +495,7 @@ static const char* const DICT[][2] = {
   {"Licht: dag", "Light: day"},
   {"Licht: nacht", "Light: night"},
   {"Schermbeveil.", "Screensaver"},
-  {"Cilinderinhoud", "Displacement"},
+  {"Cilinderinhoud", "Engine size"},
   {"Vulgraad", "Vol. efficiency"},
   {"Benzineprijs", "Fuel price"},
   {"Olie + filter", "Oil + filter"},
@@ -2021,7 +2023,7 @@ struct Setting {
   uint8_t group; const char* name; float* v;
   float mn, mx, step; uint8_t dec; const char* unit; const char* key;
 };
-static const char* SET_GROUPS[] = {"Schakellamp", "Waarschuwing", "Scherm", "Versnellingen", "Verbruik", "Onderhoud", "Sweep & dyno", "Banden", "Slapen",
+static const char* SET_GROUPS[] = {"Schakelpunten", "Waarschuwing", "Scherm", "Versnellingen", "Motor en tank", "Onderhoud", "Sweep & dyno", "Banden", "Slapen",
 #if BOARD_S3
                                    "Geluid",
 #endif
@@ -2056,7 +2058,7 @@ static Setting SETTINGS[] = {
   {4, "Cilinderinhoud",   &setDisp,      0.8f, 3.0f, 0.01f, 2, "l",  "dsp"},
   {4, "Vulgraad",         &setVE,          40,  130, 0.5f, 1, "%",    "ve"},
   {4, "Benzineprijs",     &setFuelPrice, 0.5f, 4.0f, 0.01f, 2, "euro", "fpr"},
-  {4, "Tankinhoud",       &setTankL,       20,   80,    1, 0, "l",   "tnk"},
+  {4, "Tankgrootte",      &setTankL,       20,   80,    1, 0, "l",   "tnk"},
   {5, "Olie + filter",    &setSvcOil,    2000, 50000,  500, 0, "km", "iv0"},
   {5, "Luchtfilter",      &setSvcAir,    5000, 100000, 1000, 0, "km", "iv1"},
   {5, "Bougies",          &setSvcPlug,   5000, 150000, 1000, 0, "km", "iv2"},
@@ -2093,7 +2095,7 @@ static int nextGroup(int g) {
   for (int i = 0; i < SET_NGROUPS; i++) if (groupPos(i) == p) return i;
   return 0;
 }
-static int setGroup = SET_NGROUPS - 1;                       // begint op de taal, daarna groep 1
+static int setGroup = -1;                                     // -1 = het menu met alle groepen
 
 void settingsLoad() {
   for (int i = 0; i < SET_N; i++) {
@@ -3761,8 +3763,30 @@ void drawTrip() {
 #define SET_Y0   34
 #define SET_RH   27
 #define SET_BY   208
-void drawSettings() {
+// menu: alle groepen als knoppen, 2 naast elkaar
+#define SM_Y0   36
+#define SM_RH   34
+static int menuGroup(int x, int y) {                           // welke groep staat hier? -1 = geen
+  int p = (y - SM_Y0) / SM_RH * 2 + (x >= W / 2 ? 1 : 0);
+  if (y < SM_Y0 || p >= SET_NGROUPS) return -1;
+  for (int g = 0; g < SET_NGROUPS; g++) if (groupPos(g) == p) return g;
+  return -1;
+}
+void drawSetMenu() {
   drawHeader(LG("Instellingen", "Settings"));
+  for (int g = 0; g < SET_NGROUPS; g++) {
+    int p = groupPos(g);
+    drawBtn(p % 2 ? 163 : 4, SM_Y0 + p / 2 * SM_RH, 153, SM_RH - 5, tr(SET_GROUPS[g]), C_HONDA);
+  }
+}
+void drawSettings() {
+  if (setGroup < 0) { drawSetMenu(); return; }
+  String title = tr(SET_GROUPS[setGroup]);
+  if (setGroup == 7) {                                         // banden: laat zien hoeveel de snelheid wordt aangepast
+    float pc = (tyreFactor() - 1) * 100;
+    title += String(" (") + (pc >= 0 ? "+" : "") + String(pc, 1) + "% km/h)";
+  }
+  drawHeader(title);
   int idx[6]; int n = groupItems(idx);
   for (int k = 0; k < n; k++) {
     Setting& st = SETTINGS[idx[k]];
@@ -3784,16 +3808,11 @@ void drawSettings() {
     }
     cv.drawFastHLine(6, YY(y + SET_RH - 1), 308, C_DKGREY);
   }
-  // onderbalk: groep wisselen (van pagina wisselen gaat via de kopbalk, net als elders)
-  cv.fillRoundRect(4, YY(SET_BY + 1), 312, 28, 6, C_PANEL);
-  cv.drawRoundRect(4, YY(SET_BY + 1), 312, 28, 6, C_HONDA);
-  String g = String(tr(SET_GROUPS[setGroup])) + "  " + String(groupPos(setGroup) + 1) + "/" + String(SET_NGROUPS);
-  if (setGroup == 3) g = (gearRatio > 0) ? LG("Nu: ", "Now: ") + String(gearRatio, 1) + LG(" (tik)", " (tap)") : String(LG("Rij om te meten", "Drive to measure"));
-  if (setGroup == 7) {                                       // laat zien hoeveel de snelheid wordt aangepast
-    float pc = (tyreFactor() - 1) * 100;
-    g = LG("Snelheid ", "Speed ") + String(pc >= 0 ? "+" : "") + String(pc, 1) + " %";
-  }
-  centerTextAt(g, 160, SET_BY + 20, F_B9, C_TEXT);
+  if (setGroup == 3)
+    centerText(gearRatio > 0 ? LG("Nu gemeten: ", "Measured now: ") + String(gearRatio, 1) + LG(" - tik een naam", " - tap a name") : String(LG("Rij om te meten, tik dan een naam", "Drive to measure, then tap a name")), 190, F_9, C_HINT);
+  // onderbalk: links terug naar het menu, rechts de volgende groep
+  drawBtn(4, SET_BY + 1, 100, 28, "Menu", C_HONDA);
+  drawBtn(110, SET_BY + 1, 206, 28, String(tr(SET_GROUPS[nextGroup(setGroup)])) + "  >", C_HONDA);
 }
 
 // ===========================================================================
@@ -5461,7 +5480,7 @@ void render() {
     rfToast = frameMs < toastUntil;
     rfNav = navAlpha() > 0.02f && calStep == 0;
     static uint32_t rowKey = 0xFFFFFFFF;
-    uint32_t rk = pageIdx | setGroup << 8 | (elmReady ? 1u << 16 : 0) | (uint32_t)pages.size() << 17;
+    uint32_t rk = pageIdx | (uint32_t)(uint8_t)setGroup << 8 | (elmReady ? 1u << 16 : 0) | (uint32_t)pages.size() << 17;
     if (rk != rowKey) {                                  // nieuwe pagina: eerst meten hoe groot de namen kunnen
       rowKey = rk; rowLvl = rowNeed = 0;
       if (pg.type != P_DASH) { curY0 = 0; curBuf = (uint16_t*)cv.getBuffer(); curDraw(); }
@@ -5673,16 +5692,20 @@ void handleEvents() {
     }
     if (t == P_SET) {                                          // instellingenpagina
       int n = pages.size();
+      if (setGroup < 0 && !(navAlpha() > 0.02f && evY < 46 && (evX < 68 || evX > W - 68))) {      // menu
+        int g = menuGroup(evX, evY);
+        if (g >= 0) { setGroup = g; lastDraw = 0; return; }
+      }
       int idx[6]; int cnt = groupItems(idx);
       int rowsEnd = SET_Y0 + cnt * SET_RH;
       // bladeren: de kopbalk, de zwevende pijlen (die steken over de eerste regel heen) en elke lege plek op de pagina
       bool onArrow = navAlpha() > 0.02f && evY < 46 && (evX < 68 || evX > W - 68);
       bool onRow = evY >= SET_Y0 && evY < rowsEnd && (evX >= 220 || setGroup == 3);   // knoppen; bij Versnellingen de hele regel
-      if (evY < SET_Y0 || onArrow || (!onRow && evY < SET_BY - 10)) {
+      if (evY < SET_Y0 || onArrow || setGroup < 0 || (!onRow && evY < SET_BY - 10)) {
         pageIdx = evX < W / 2 ? (pageIdx + n - 1) % n : (pageIdx + 1) % n; rr = 0;
         navShow(evX < W / 2 ? -1 : 1);
       } else if (evY >= SET_BY - 10) {
-        setGroup = nextGroup(setGroup);                         // onderbalk: volgende groep
+        setGroup = evX < 107 ? -1 : nextGroup(setGroup);        // onderbalk: menu of volgende groep
       } else {
         int row = (evY - SET_Y0) / SET_RH;
         if (row >= 0 && row < cnt) {
@@ -5698,6 +5721,7 @@ void handleEvents() {
     int n = pages.size();
     pageIdx = (evX >= W / 2) ? (pageIdx + 1) % n : (pageIdx + n - 1) % n;
     navShow(evX >= W / 2 ? 1 : -1);                             // knoppen even laten zien
+    if (pages[pageIdx].type == P_SET) setGroup = -1;            // altijd met het menu beginnen
     if (pages[pageIdx].type == P_REPLAY && (rpState == 0 || rpState == 3)) replayRequest(0);   // nieuwste rit laden
     rr = 0;
     if (pages[pageIdx].type == P_DTC) { dtcNeedRead = true; dtcMsg = ""; }
@@ -5713,7 +5737,7 @@ void handleEvents() {
         else dtcConfirm = true;
       }
     } else if (t == P_SET) {
-      if (evY >= SET_BY - 8) {                                  // 2x lang op de onderbalk = standaard
+      if (setGroup >= 0 && evY >= SET_BY - 8) {                 // 2x lang op de onderbalk = standaard
         static uint32_t sure = 0;
         if (sure && millis() - sure < 6000) { sure = 0; settingsDefaults(); toastText = LG("Alles op standaard", "Defaults restored"); toastUntil = millis() + 1500; }
         else { sure = millis(); toastText = LG("Nog eens lang = standaard", "Long press again = defaults"); toastUntil = sure + 2500; }
